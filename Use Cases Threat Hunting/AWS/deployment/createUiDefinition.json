@@ -1,0 +1,189 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/0.1.2-preview/CreateUIDefinition.MultiVm.json#",
+  "handler": "Microsoft.Azure.CreateUIDef",
+  "version": "0.1.2-preview",
+  "parameters": {
+    "config": {
+      "isWizard": true,
+      "basics": {
+        "description": "Deploy the AWS Security Operations & Cross-Cloud (AWS <-> Microsoft Entra ID <-> Microsoft Defender XDR) Pack into Microsoft Sentinel using simple section-level toggles (Deploy / Skip)."
+      }
+    },
+    "basics": [],
+    "steps": [
+      {
+        "name": "workspaceStep",
+        "label": "Workspace & Tenant",
+        "elements": [
+          {
+            "name": "workspace",
+            "type": "Microsoft.Solutions.ResourceSelector",
+            "label": "Microsoft Sentinel Workspace",
+            "resourceType": "Microsoft.OperationalInsights/workspaces",
+            "options": {
+              "filter": {
+                "subscription": "onBasics",
+                "location": "onBasics"
+              }
+            }
+          },
+          {
+            "name": "xdrEntraTenantId",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Microsoft Entra / Defender XDR Tenant ID (GUID)",
+            "defaultValue": "[subscription().tenantId]",
+            "toolTip": "Used by cross-cloud rules (A02-A04) and hunts (H02, H03, H07, H08). Defaults to current subscription Entra tenant ID."
+          },
+          {
+            "name": "defaultHuntAwsAccountId",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Default AWS Account ID Placeholder for Seeded Hunts",
+            "defaultValue": "000000000000",
+            "constraints": {
+              "regex": "^[0-9]{12}$",
+              "validationMessage": "Enter a 12-digit AWS account ID (or keep 000000000000)."
+            }
+          }
+        ]
+      },
+      {
+        "name": "componentsStep",
+        "label": "Pack Components",
+        "elements": [
+          {
+            "name": "deployWatchlists",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy all 12 Sentinel Watchlists (with safe Verified=false placeholder rows)",
+            "defaultValue": true
+          },
+          {
+            "name": "deployCustomTables",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy all 5 Custom _CL Analytics Tables (Summary destinations + CloudFront)",
+            "defaultValue": true
+          },
+          {
+            "name": "deployFunctions",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy all 6 Workspace KQL Functions (fn_AWS_*)",
+            "defaultValue": true
+          },
+          {
+            "name": "deploySummaryRules",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy all 4 Scheduled Summary Rules (S01-S04)",
+            "defaultValue": false
+          },
+          {
+            "name": "summaryBinSizeMinutes",
+            "type": "Microsoft.Common.DropDown",
+            "label": "Summary Rule Execution Bin Size (Minutes)",
+            "defaultValue": "20 minutes",
+            "constraints": {
+              "allowedValues": [
+                {
+                  "label": "20 minutes",
+                  "value": "20"
+                },
+                {
+                  "label": "30 minutes",
+                  "value": "30"
+                },
+                {
+                  "label": "60 minutes",
+                  "value": "60"
+                }
+              ]
+            },
+            "visible": "[steps('componentsStep').deploySummaryRules]"
+          },
+          {
+            "name": "deployHuntingQueries",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy all 15 Sentinel Hunting Queries (H01-H15)",
+            "defaultValue": true
+          },
+          {
+            "name": "deployDiscoveryQueries",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy all 9 AWS Schema & UEBA Discovery Queries (D01-D09)",
+            "defaultValue": true
+          },
+          {
+            "name": "deployAnalyticRules",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy all 26 Scheduled Analytic Rules (A01-A06 & P0-01..P2-01b)",
+            "defaultValue": true
+          },
+          {
+            "name": "enableAnalyticRules",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Enable Analytic Rules immediately (unchecked = deploy Disabled for safe review)",
+            "defaultValue": false,
+            "visible": "[steps('componentsStep').deployAnalyticRules]"
+          }
+        ]
+      },
+      {
+        "name": "workbooksStep",
+        "label": "Workbooks",
+        "elements": [
+          {
+            "name": "deployWorkbooks",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy Microsoft Sentinel Workbooks",
+            "defaultValue": true
+          },
+          {
+            "name": "deploySecOpsWorkbook",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy 10-Tab AWS Security Operations & Cross-Cloud Control Plane Workbook",
+            "defaultValue": true,
+            "visible": "[steps('workbooksStep').deployWorkbooks]"
+          },
+          {
+            "name": "secOpsWorkbookDisplayName",
+            "type": "Microsoft.Common.TextBox",
+            "label": "10-Tab Security Operations Workbook Display Name",
+            "defaultValue": "AWS Security Operations & Cross-Cloud Control Plane",
+            "visible": "[and(steps('workbooksStep').deployWorkbooks, steps('workbooksStep').deploySecOpsWorkbook)]"
+          },
+          {
+            "name": "deployCrossCloudWorkbook",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Deploy 8-Tab AWS Cross-Cloud Detection & Investigation Workbook",
+            "defaultValue": true,
+            "visible": "[steps('workbooksStep').deployWorkbooks]"
+          },
+          {
+            "name": "crossCloudWorkbookDisplayName",
+            "type": "Microsoft.Common.TextBox",
+            "label": "8-Tab Cross-Cloud Investigation Workbook Display Name",
+            "defaultValue": "AWS Cross-Cloud Detection & Investigation",
+            "visible": "[and(steps('workbooksStep').deployWorkbooks, steps('workbooksStep').deployCrossCloudWorkbook)]"
+          }
+        ]
+      }
+    ],
+    "outputs": {
+      "workspaceName": "[steps('workspaceStep').workspace.name]",
+      "workspaceLocation": "[steps('workspaceStep').workspace.location]",
+      "xdrEntraTenantId": "[steps('workspaceStep').xdrEntraTenantId]",
+      "defaultHuntAwsAccountId": "[steps('workspaceStep').defaultHuntAwsAccountId]",
+      "deployWatchlists": "[steps('componentsStep').deployWatchlists]",
+      "deployCustomTables": "[steps('componentsStep').deployCustomTables]",
+      "deployFunctions": "[steps('componentsStep').deployFunctions]",
+      "deploySummaryRules": "[steps('componentsStep').deploySummaryRules]",
+      "summaryBinSizeMinutes": "[int(steps('componentsStep').summaryBinSizeMinutes)]",
+      "deployHuntingQueries": "[steps('componentsStep').deployHuntingQueries]",
+      "deployDiscoveryQueries": "[steps('componentsStep').deployDiscoveryQueries]",
+      "deployAnalyticRules": "[steps('componentsStep').deployAnalyticRules]",
+      "enableAnalyticRules": "[steps('componentsStep').enableAnalyticRules]",
+      "deployWorkbooks": "[steps('workbooksStep').deployWorkbooks]",
+      "deploySecOpsWorkbook": "[steps('workbooksStep').deploySecOpsWorkbook]",
+      "secOpsWorkbookDisplayName": "[steps('workbooksStep').secOpsWorkbookDisplayName]",
+      "deployCrossCloudWorkbook": "[steps('workbooksStep').deployCrossCloudWorkbook]",
+      "crossCloudWorkbookDisplayName": "[steps('workbooksStep').crossCloudWorkbookDisplayName]"
+    }
+  }
+}
