@@ -1,0 +1,22 @@
+// REVIEW ONLY - Summary Rule KQL Spec: S01 -> Target Table: AWS_S3DataAccess_5m_CL
+// Schedule: Every 5m (or 15m) over S3 CloudTrail data events. Parses RequestParameters ONCE so neither
+// S3 exfiltration detections nor workbook trend visuals re-parse raw S3 data-event JSON repeatedly.
+AWSCloudTrail
+| where TimeGenerated > ago(15m)
+| where EventSource == "s3.amazonaws.com"
+| where EventName in ("GetObject", "HeadObject", "CopyObject", "ListObjects", "ListObjectsV2", "DeleteObjects", "PutBucketPolicy", "DeleteBucketPolicy", "PutBucketAcl", "PutBucketPublicAccessBlock", "DeletePublicAccessBlock")
+| extend Req = parse_json(RequestParameters)
+| extend BucketName = tostring(Req.bucketName),
+    ObjectKey = tostring(Req.key)
+| extend ObjectPrefix = iff(ObjectKey contains "/", tostring(split(ObjectKey, "/")[0]), ObjectKey)
+| summarize
+    TotalEvents = count(),
+    SuccessEvents = countif(isempty(ErrorCode) and isempty(ErrorMessage)),
+    DeniedEvents = countif(ErrorCode in ("AccessDenied", "AllAccessDisabled", "InvalidAccessKeyId")),
+    DistinctObjects = dcountif(ObjectKey, EventName in ("GetObject", "CopyObject") and isempty(ErrorCode)),
+    DistinctPrefixes = dcountif(ObjectPrefix, isnotempty(ObjectPrefix)),
+    SampleEvents = make_set(AwsEventId, 10)
+    by WindowStart=bin(TimeGenerated, 5m), RecipientAccountId, ActorAccountId=UserIdentityAccountId,
+       AWSRegion, EventName, UserIdentityType, AwsPrincipalArn=UserIdentityArn,
+       AwsAccessKeyId=UserIdentityAccessKeyId, SourceIpAddress, BucketName
+| take 10000

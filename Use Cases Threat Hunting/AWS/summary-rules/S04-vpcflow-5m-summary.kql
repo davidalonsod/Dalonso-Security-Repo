@@ -1,0 +1,19 @@
+// REVIEW ONLY - Summary Rule KQL Spec: S04 -> Target Table: AWS_VPCFlow_5m_CL
+// Schedule: Every 5m over AWSVPCFlow. Compresses high-volume flow logs into 5-minute aggregates
+// while preserving AccountId, Region, VpcId, SubnetId, InterfaceId, InstanceId, ports, protocol, action, and bytes.
+AWSVPCFlow
+| where TimeGenerated > ago(15m)
+| where LogStatus != "NODATA" and LogStatus != "SKIPDATA"
+| extend EffectiveDstAddr = iff(isnotempty(PktDstAddr), PktDstAddr, DstAddr),
+    EffectiveSrcAddr = iff(isnotempty(PktSrcAddr), PktSrcAddr, SrcAddr)
+| summarize
+    FlowRecords = count(),
+    TotalBytes = sum(Bytes),
+    TotalPackets = sum(Packets),
+    DistinctDstIps = dcount(EffectiveDstAddr),
+    DistinctDstPorts = dcount(DstPort),
+    SynOnlyFlows = countif(TcpFlags == 2)
+    by WindowStart=bin(TimeGenerated, 5m), AccountId, Region, VpcId, SubnetId, InterfaceId,
+       InstanceId, FlowDirection, Action, EffectiveSrcAddr, EffectiveDstAddr, DstPort, Protocol,
+       PktDstAwsService, SublocationType
+| take 10000

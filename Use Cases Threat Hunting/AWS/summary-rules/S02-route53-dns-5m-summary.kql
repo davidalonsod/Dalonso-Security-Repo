@@ -1,0 +1,27 @@
+// REVIEW ONLY - Summary Rule KQL Spec: S02 -> Target Table: AWS_Route53_5m_CL
+// Schedule: Every 5m over AWSRoute53Resolver. Pre-computes parent domain, subdomain label length,
+// NXDOMAIN counts, and distinct subdomain fan-out to keep DNS visuals and baselines fast and cheap.
+AWSRoute53Resolver
+| where TimeGenerated > ago(15m)
+| extend CleanQname = trim_end(@"\.", tolower(QueryName))
+| where isnotempty(CleanQname)
+| extend Labels = split(CleanQname, ".")
+| extend LabelCount = array_length(Labels)
+| extend ParentDomain = iff(LabelCount >= 2, strcat(tostring(Labels[LabelCount - 2]), ".", tostring(Labels[LabelCount - 1])), CleanQname),
+    LeftmostLabel = tostring(Labels[0]),
+    InstanceId = tostring(SrcIds.instance)
+| extend LeftmostLen = strlen(LeftmostLabel),
+    DigitHexChars = countof(LeftmostLabel, @"[0-9a-f\-]", "regex")
+| summarize
+    TotalQueries = count(),
+    NxDomainCount = countif(Rcode =~ "NXDOMAIN"),
+    ServFailCount = countif(Rcode =~ "SERVFAIL"),
+    FirewallBlocks = countif(FirewallRuleAction =~ "BLOCK"),
+    DistinctSubdomains = dcount(CleanQname),
+    MaxLabelLength = max(LeftmostLen),
+    AvgLabelLength = round(avg(todouble(LeftmostLen)), 1),
+    LongLabelQueries = countif(LeftmostLen >= 32),
+    TxtOrNullQueries = countif(QueryType in~ ("TXT", "NULL", "CNAME", "MX")),
+    QueryTypes = make_set(QueryType, 10)
+    by WindowStart=bin(TimeGenerated, 5m), AccountId, Region, VpcId, SrcAddr, InstanceId, ParentDomain
+| take 10000

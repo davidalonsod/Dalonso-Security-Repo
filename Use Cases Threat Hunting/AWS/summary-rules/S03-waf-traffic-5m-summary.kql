@@ -1,0 +1,26 @@
+// REVIEW ONLY - Summary Rule KQL Spec: S03 -> Target Table: AWS_WAF_5m_CL
+// Schedule: Every 5m over AWSWAF. Extracts Host/User-Agent from Headers once and aggregates by
+// WebAclId, Host, URI prefix, ClientIp, Country, Action, and TerminatingRuleId.
+AWSWAF
+| where TimeGenerated > ago(15m)
+| mv-apply Hdr = Headers on (
+    summarize
+        HostHeader = take_anyif(tostring(Hdr.value), tolower(tostring(Hdr.name)) == "host"),
+        UserAgent = take_anyif(tostring(Hdr.value), tolower(tostring(Hdr.name)) == "user-agent")
+)
+| extend UriPrefix = tostring(split(Uri, "?")[0])
+| extend UriSegment = strcat("/", tostring(split(trim_start("/", UriPrefix), "/")[0]))
+| summarize
+    TotalRequests = count(),
+    AllowedCount = countif(Action =~ "ALLOW"),
+    BlockedCount = countif(Action =~ "BLOCK"),
+    ChallengeOrCaptchaCount = countif(Action in~ ("CAPTCHA", "Challenge")),
+    Success2xx3xxAllowed = countif(Action =~ "ALLOW" and ResponseCodeSent between (200 .. 399)),
+    Error4xx5xxCount = countif(ResponseCodeSent >= 400),
+    DistinctUris = dcount(UriPrefix),
+    SampleRules = make_set(TerminatingRuleId, 15),
+    SampleUserAgents = make_set(UserAgent, 5)
+    by WindowStart=bin(TimeGenerated, 5m), WebAclId, HttpSourceName, HttpSourceId,
+       HostHeader=coalesce(HostHeader, "UnknownHost"), UriSegment, ClientIp, Country,
+       Action, TerminatingRuleId, Ja3Fingerprint
+| take 10000
