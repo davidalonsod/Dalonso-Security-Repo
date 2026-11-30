@@ -1,0 +1,95 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P1-03b - VPC Flow Threat-Intel IP Egress and Low-Jitter Beaconing
+description: |
+  REVIEW ONLY. Correlates AWSVPCFlow outbound internet sessions against active IPv4 indicators in
+  ThreatIntelIndicators AND detects low-jitter periodic egress beaconing across >= 12 distinct
+  5-minute intervals with consistent byte sizes to external non-AWS destinations.
+severity: High
+requiredDataConnectors:
+  - connectorId: AWSS3
+    dataTypes: [AWSVPCFlow]
+  - connectorId: ThreatIntelligence
+    dataTypes: [ThreatIntelIndicators]
+queryFrequency: 1h
+queryPeriod: 14d
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [CommandAndControl]
+relevantTechniques: [T1071]
+query: |
+  // REVIEW ONLY. Validate AWSVPCFlow and ThreatIntelIndicators schemas first.
+  let InfraAllowlist = _GetWatchlist('AWS_NetworkInfraAllowlist')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and isnotempty(tostring(column_ifexists("InterfaceId", "")))
+  | project tostring(column_ifexists("InterfaceId", ""));
+  let ActiveIpTi = ThreatIntelIndicators
+  | where TimeGenerated > ago(14d)
+  | summarize arg_max(TimeGenerated, *) by Id
+  | where IsActive == true and IsDeleted != true and Revoked != true
+  | where ValidUntil > now() and Confidence >= 65
+  | where ObservableKey has "ipv4" and isnotempty(ObservableValue)
+  | project TiIp=ObservableValue, TiId=Id, TiConfidence=Confidence;
+  let RecentEgress = materialize(
+      AWSVPCFlow
+      | where TimeGenerated > ago(2h) and LogStatus == "OK" and Action == "ACCEPT"
+      | where InterfaceId !in (InfraAllowlist)
+      | extend OrigSrc = iff(isnotempty(PktSrcAddr), PktSrcAddr, SrcAddr),
+          OrigDst = iff(isnotempty(PktDstAddr), PktDstAddr, DstAddr)
+      | where ipv4_is_private(OrigSrc) and isnotnull(parse_ipv4(OrigDst)) and ipv4_is_private(OrigDst) == false
+      | where isempty(PktDstAwsService) and DstPort != 123
+  );
+  let TiMatches = RecentEgress
+  | where ingestion_time() > ago(30m)
+  | join kind=inner ActiveIpTi on $left.OrigDst == $right.TiIp
+  | summarize TimeGenerated=min(TimeGenerated), TotalBytes=sum(Bytes), TotalPackets=sum(Packets),
+      ActiveBins=dcount(bin(TimeGenerated, 5m))
+      by AccountId, Region, VpcId, SubnetId, InterfaceId, InstanceId, OrigSrc, OrigDst, DstPort, Protocol, TiId, TiConfidence
+  | project TimeGenerated, AWSAccountId=AccountId, AWSRegion=Region, VpcId, SubnetId, InterfaceId,
+      InstanceId, SourceIpAddress=OrigSrc, DestinationIpAddress=OrigDst, DstPortStr=tostring(DstPort),
+      ProtocolStr=tostring(Protocol), TotalBytesStr=tostring(TotalBytes),
+      SignalType=strcat("ThreatIntelIpMatch(Confidence=", TiConfidence, ",Id=", TiId, ")");
+  let BeaconCandidates = RecentEgress
+  | summarize BinBytes=sum(Bytes), BinFlows=count()
+      by Window5m=bin(TimeGenerated, 5m), AccountId, Region, VpcId, SubnetId, InterfaceId, InstanceId, OrigSrc, OrigDst, DstPort, Protocol
+  | summarize TimeGenerated=max(Window5m), ActiveBins=count(), AvgBinBytes=avg(todouble(BinBytes)),
+      StdevBinBytes=stdev(todouble(BinBytes)), TotalBytes=sum(BinBytes)
+      by AccountId, Region, VpcId, SubnetId, InterfaceId, InstanceId, OrigSrc, OrigDst, DstPort, Protocol
+  | extend CoeffVariation = StdevBinBytes / max_of(AvgBinBytes, 1.0)
+  | where ActiveBins >= 16 and AvgBinBytes between (64.0 .. 65536.0) and CoeffVariation <= 0.20
+  | project TimeGenerated, AWSAccountId=AccountId, AWSRegion=Region, VpcId, SubnetId, InterfaceId,
+      InstanceId, SourceIpAddress=OrigSrc, DestinationIpAddress=OrigDst, DstPortStr=tostring(DstPort),
+      ProtocolStr=tostring(Protocol), TotalBytesStr=tostring(TotalBytes),
+      SignalType=strcat("LowJitterPeriodicBeacon(Bins=", ActiveBins, ",CV=", round(CoeffVariation, 3), ")");
+  union TiMatches, BeaconCandidates
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: DestinationIpAddress
+customDetails:
+  AWSAccountId: AWSAccountId
+  AWSRegion: AWSRegion
+  VpcId: VpcId
+  SubnetId: SubnetId
+  InterfaceId: InterfaceId
+  InstanceId: InstanceId
+  DstPort: DstPortStr
+  Protocol: ProtocolStr
+  TotalBytes: TotalBytesStr
+  SignalType: SignalType
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [IP]
+    groupByCustomDetails: [AWSAccountId, VpcId, SignalType]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

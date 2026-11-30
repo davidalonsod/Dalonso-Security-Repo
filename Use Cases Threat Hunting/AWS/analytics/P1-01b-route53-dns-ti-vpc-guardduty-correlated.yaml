@@ -1,0 +1,90 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P1-01b - Route 53 Queries Matching Threat Intel and Correlated VPC Egress
+description: |
+  REVIEW ONLY. Correlates AWSRoute53Resolver DNS queries against active high-confidence domain
+  indicators in ThreatIntelIndicators and joins resolved Answer IPs against AWSVPCFlow accepted
+  outbound connections from the same source workload IP, distinguishing unfollowed DNS lookups
+  from active C2 connections.
+severity: High
+requiredDataConnectors:
+  - connectorId: AWSRoute53ResolverCCPDefinition
+    dataTypes: [AWSRoute53Resolver]
+  - connectorId: AWSS3
+    dataTypes: [AWSVPCFlow]
+  - connectorId: ThreatIntelligence
+    dataTypes: [ThreatIntelIndicators]
+queryFrequency: 1h
+queryPeriod: 14d
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [CommandAndControl]
+relevantTechniques: [T1071]
+query: |
+  // REVIEW ONLY. Validate AWSRoute53Resolver, ThreatIntelIndicators, and AWSVPCFlow schemas first.
+  let ActiveDomainTi = ThreatIntelIndicators
+  | where TimeGenerated > ago(14d)
+  | summarize arg_max(TimeGenerated, *) by Id
+  | where IsActive == true and IsDeleted != true and Revoked != true
+  | where ValidUntil > now() and Confidence >= 60
+  | where ObservableKey has "domain" and isnotempty(ObservableValue)
+  | project TiDomain=tolower(trim_end(@"\.", ObservableValue)), TiId=Id, TiConfidence=Confidence, TiTags=Tags;
+  let DnsHits = AWSRoute53Resolver
+  | where TimeGenerated > ago(2h) and ingestion_time() > ago(1h)
+  | extend CleanQname = trim_end(@"\.", tolower(QueryName))
+  | extend Labels = split(CleanQname, ".")
+  | extend LabelCount = array_length(Labels)
+  | where LabelCount >= 2
+  | extend ParentDomain = strcat(tostring(Labels[LabelCount - 2]), ".", tostring(Labels[LabelCount - 1])),
+      InstanceId = tostring(SrcIds.instance),
+      FirstAnswerIp = tostring(Answers[0].Rdata)
+  | join kind=inner ActiveDomainTi on $left.ParentDomain == $right.TiDomain
+  | summarize FirstQueryUtc=min(TimeGenerated), QueryCount=count(), SampleQueries=make_set(CleanQname, 10),
+      ResolvedIp=take_any(FirstAnswerIp)
+      by AccountId, Region, VpcId, SrcAddr, InstanceId, ParentDomain, TiId, TiConfidence, FirewallRuleAction;
+  let VpcConnections = AWSVPCFlow
+  | where TimeGenerated > ago(1h) and Action == "ACCEPT"
+  | summarize ConnectedBytes=sum(Bytes), ConnectedPackets=sum(Packets), DstPorts=make_set(DstPort, 10)
+      by AccountId, SrcAddr, ResolvedIp=DstAddr;
+  DnsHits
+  | join kind=leftouter VpcConnections on AccountId, SrcAddr, ResolvedIp
+  | extend PostResolutionState = case(
+      FirewallRuleAction =~ "BLOCK", "BlockedByRoute53DnsFirewall",
+      coalesce(ConnectedBytes, 0) > 0, "ResolvedAndConnectedInVpcFlow",
+      "DnsLookupObservedNoMatchedIpFlow"),
+      ConnectedBytesStr = tostring(coalesce(ConnectedBytes, 0)),
+      TiConfidenceStr = tostring(TiConfidence)
+  | project TimeGenerated=FirstQueryUtc, AWSAccountId=AccountId, AWSRegion=Region, VpcId,
+      SourceIpAddress=SrcAddr, InstanceId, ParentDomain, ResolvedIp, PostResolutionState,
+      ConnectedBytesStr, TiId, TiConfidenceStr
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: InstanceId
+customDetails:
+  AWSAccountId: AWSAccountId
+  VpcId: VpcId
+  InstanceId: InstanceId
+  ParentDomain: ParentDomain
+  ResolvedIp: ResolvedIp
+  PostResolutionState: PostResolutionState
+  ConnectedBytes: ConnectedBytesStr
+  TiId: TiId
+  TiConfidence: TiConfidenceStr
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [IP]
+    groupByCustomDetails: [AWSAccountId, ParentDomain]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

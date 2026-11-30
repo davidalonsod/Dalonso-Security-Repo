@@ -1,0 +1,100 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P0-01 - Root or Break-Glass Runtime Activity and Escalation
+description: |
+  REVIEW ONLY. Detects interactive ConsoleLogin or non-service API activity by an AWS Root
+  principal outside approved break-glass windows (AWS_BreakGlassWindows watchlist), escalating
+  severity to Critical when MFA is absent, source IP is outside approved break-glass CIDRs, or
+  high-impact actions (CreateAccessKey, IAM policy/trust edits, AssumeRole, account password
+  policy changes) occur. Excludes AWS internal service-invoked root events to avoid false positives.
+severity: High
+requiredDataConnectors:
+  - connectorId: AWSS3
+    dataTypes: [AWSCloudTrail]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, PrivilegeEscalation]
+relevantTechniques: [T1078, T1098]
+query: |
+  // REVIEW ONLY. Validate AWSCloudTrail schema first via discovery/D02-awscloudtrail-schema-and-dataevents-check.kql
+  let ApprovedBreakGlass = _GetWatchlist('AWS_BreakGlassWindows')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project BgAccountId=tostring(column_ifexists("AWSAccountId", "")), AllowedCidr=tostring(column_ifexists("AllowedSourceCidr", "")),
+      AllowedRegion=tostring(column_ifexists("AllowedRegion", "")), ValidFrom=todatetime(column_ifexists("ValidFromUtc", "")), ValidTo=todatetime(column_ifexists("ValidToUtc", ""));
+  let EscalationEvents = dynamic([
+      "CreateAccessKey", "CreateLoginProfile", "UpdateLoginProfile", "DeactivateMFADevice",
+      "DeleteVirtualMFADevice", "AttachUserPolicy", "AttachRolePolicy", "PutUserPolicy",
+      "PutRolePolicy", "UpdateAssumeRolePolicy", "AssumeRole", "StopLogging", "DeleteTrail"
+  ]);
+  AWSCloudTrail
+  | where TimeGenerated > ago(1h)
+  | where UserIdentityType =~ "Root"
+  | where isempty(UserIdentityInvokedBy) and EventTypeName != "AwsServiceEvent"
+  | where SourceIpAddress !endswith ".amazonaws.com" and SourceIpAddress != "AWS Internal"
+  | extend AddData = parse_json(AdditionalEventData), Resp = parse_json(ResponseElements)
+  | extend ConsoleLoginResult = tostring(Resp.ConsoleLogin),
+      ConsoleMfa = tostring(AddData.MFAUsed)
+  | where ConsoleLoginResult !~ "Failure"
+  | extend MfaAuthenticated = (SessionMfaAuthenticated == true or ConsoleMfa =~ "Yes"),
+      AWSAccountId = coalesce(RecipientAccountId, UserIdentityAccountId)
+  | join kind=leftouter ApprovedBreakGlass on $left.AWSAccountId == $right.BgAccountId
+  | extend IsApprovedWindow = (isnotnull(ValidFrom) and TimeGenerated between (ValidFrom .. ValidTo)
+      and (isempty(AllowedRegion) or AWSRegion =~ AllowedRegion)
+      and (isempty(AllowedCidr) or ipv4_is_in_range(SourceIpAddress, AllowedCidr)))
+  | where IsApprovedWindow == false
+  | summarize
+      TimeGenerated = min(TimeGenerated),
+      LastSeenUtc = max(TimeGenerated),
+      LatestIngest = max(ingestion_time()),
+      EventCount = count(),
+      EventsObserved = make_set(EventName, 25),
+      HasEscalationAction = countif(EventName in (EscalationEvents)) > 0,
+      AnyUnauthenticatedMfa = countif(MfaAuthenticated == false) > 0,
+      ErrorCodes = make_set(ErrorCode, 10),
+      SampleRequestParams = tostring(take_any(RequestParameters)),
+      AwsEventId = take_any(AwsEventId)
+      by AWSAccountId, AWSRegion, SourceIpAddress, UserAgent, UserIdentityArn
+  | where LatestIngest > ago(15m)
+  | extend DynamicSeverity = iff(AnyUnauthenticatedMfa or HasEscalationAction, "Critical", "High"),
+      AccountName = "root",
+      EventsSummary = tostring(EventsObserved),
+      ErrorCodeSummary = tostring(ErrorCodes),
+      MfaStatus = iff(AnyUnauthenticatedMfa, "MFA_MISSING_ON_ROOT", "MFA_PRESENT")
+  | project TimeGenerated, LastSeenUtc, AwsEventId, AWSAccountId, AWSRegion, AccountName,
+      UserIdentityArn, SourceIpAddress, UserAgent, MfaStatus, EventCount, EventsSummary,
+      ErrorCodeSummary, SampleRequestParams, DynamicSeverity
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: AccountName
+      - identifier: CloudAppAccountId
+        columnName: AWSAccountId
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  AWSAccountId: AWSAccountId
+  AWSRegion: AWSRegion
+  UserIdentityArn: UserIdentityArn
+  MfaStatus: MfaStatus
+  EventsSummary: EventsSummary
+  ErrorCodeSummary: ErrorCodeSummary
+alertDetailsOverride:
+  alertDisplayNameFormat: "AWS Root runtime activity in account {{AWSAccountId}} ({{MfaStatus}})"
+  alertSeverityColumnName: DynamicSeverity
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT2H
+    matchingMethod: Selected
+    groupByEntities: [Account, IP]
+    groupByCustomDetails: [AWSAccountId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

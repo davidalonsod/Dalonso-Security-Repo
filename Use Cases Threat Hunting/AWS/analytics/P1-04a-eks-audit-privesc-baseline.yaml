@@ -1,0 +1,104 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P1-04a - EKS Audit Pod Exec, Privileged Workload and Cluster-Admin Escalation (Single-Source)
+description: |
+  REVIEW ONLY. Schema-unassumed Kubernetes/EKS audit rule reading normalized audit.k8s.io/v1 JSON
+  events from AWSCloudWatch (validate actual destination table first via discovery/D07-eks-audit-discovery.kql).
+  Detects interactive pods/exec, pods/attach, or pods/portforward; privileged or hostNetwork/hostPID/hostPath
+  pod creation; cluster-admin RoleBinding/ClusterRoleBinding creation; bulk secret reads across >= 5 secrets;
+  non-healthz system:anonymous access; and mutating webhook or audit-sink tampering, excluding known
+  Kubernetes system/controller accounts.
+severity: High
+requiredDataConnectors:
+  - connectorId: AWSS3
+    dataTypes: [AWSCloudWatch]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [PrivilegeEscalation, Execution, CredentialAccess]
+relevantTechniques: [T1609, T1610]
+query: |
+  // REVIEW ONLY. Run discovery/D07-eks-audit-discovery.kql FIRST to confirm whether EKS audit logs
+  // land in AWSCloudWatch (JSON in Message) or a custom *_CL table.
+  let ApprovedControllers = _GetWatchlist('AWS_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalArnPattern", "")));
+  let EksAudit = materialize(
+      AWSCloudWatch
+      | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+      | where Message has "\"kind\":\"Event\"" and Message has "audit.k8s.io/"
+      | extend Audit = parse_json(Message)
+      | where tostring(Audit.stage) == "ResponseComplete"
+      | extend ResponseCode = toint(Audit.responseStatus.code)
+      | where ResponseCode between (200 .. 299) or ResponseCode == 101
+      | extend Username = tostring(Audit.user.username),
+          Verb = tostring(Audit.verb),
+          Resource = tostring(Audit.objectRef.resource),
+          Subresource = tostring(Audit.objectRef.subresource),
+          Namespace = coalesce(tostring(Audit.objectRef.namespace), "cluster-scoped"),
+          ObjectName = tostring(Audit.objectRef.name),
+          SourceIp = tostring(Audit.sourceIPs[0]),
+          UserAgent = tostring(Audit.userAgent),
+          RequestUri = tostring(Audit.requestURI),
+          ClusterName = coalesce(tostring(Audit.annotations["arn.amazonaws.com/cluster-name"]), extract(@"/aws/eks/([^/]+)/cluster", 1, Message), "UnknownCluster"),
+          ReqText = tostring(Audit.requestObject)
+      | where not(Username startswith "system:node:" or Username startswith "system:kube-"
+          or Username in ("system:apiserver", "eks:addon-manager", "eks:node-manager", "eks:fargate-manager"))
+      | where tolower(Username) !in (ApprovedControllers)
+  );
+  let AtomicRiskEvents = EksAudit
+  | extend EksSignal = case(
+      Username == "system:anonymous" and not(RequestUri in ("/healthz", "/livez", "/readyz")),
+          "AnonymousApiAccessSucceeded",
+      Resource == "pods" and Subresource in ("exec", "attach", "portforward") and Verb in ("create", "get", "connect"),
+          strcat("InteractivePodSubresource:", Subresource),
+      Resource == "pods" and Verb in ("create", "update", "patch") and ReqText matches regex @"(?i)(""privileged""\s*:\s*true|""hostNetwork""\s*:\s*true|""hostPID""\s*:\s*true|""hostIPC""\s*:\s*true|""hostPath""\s*:)",
+          "PrivilegedOrHostNamespacePodSpec",
+      Resource in ("clusterrolebindings", "rolebindings") and Verb in ("create", "update", "patch") and ReqText matches regex @"(?i)(cluster-admin|system:masters|escalate|bind)",
+          "ClusterAdminBindingCreated",
+      Resource == "serviceaccounts" and Subresource == "token" and Verb == "create" and Namespace == "kube-system",
+          "KubeSystemServiceAccountTokenRequest",
+      Resource in ("mutatingwebhookconfigurations", "validatingwebhookconfigurations", "auditsinks") and Verb in ("create", "update", "patch", "delete"),
+          "AdmissionOrAuditControlTampering",
+      "")
+  | where isnotempty(EksSignal)
+  | project TimeGenerated, ClusterName, Namespace, Resource, ObjectName, Username, SourceIp, UserAgent, EksSignal;
+  let BulkSecretReads = EksAudit
+  | where Resource == "secrets" and Verb in ("get", "list", "watch")
+  | summarize TimeGenerated=min(TimeGenerated), SecretTouches=count(), DistinctSecrets=dcount(ObjectName), SampleSecret=take_any(ObjectName)
+      by ClusterName, Namespace, Username, SourceIp, UserAgent
+  | where DistinctSecrets >= 5 or SecretTouches >= 15
+  | project TimeGenerated, ClusterName, Namespace, Resource="secrets", ObjectName=SampleSecret,
+      Username, SourceIp, UserAgent, EksSignal=strcat("BulkSecretAccess(Distinct=", DistinctSecrets, ")");
+  union AtomicRiskEvents, BulkSecretReads
+  | project TimeGenerated, ClusterName, Namespace, Resource, ObjectName, AccountName=Username,
+      SourceIpAddress=SourceIp, UserAgent, EksSignal
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: AccountName
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  ClusterName: ClusterName
+  Namespace: Namespace
+  Resource: Resource
+  ObjectName: ObjectName
+  EksSignal: EksSignal
+  UserAgent: UserAgent
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT2H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [ClusterName, EksSignal]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

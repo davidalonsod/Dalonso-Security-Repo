@@ -1,0 +1,91 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P0-05 - CloudTrail Selector Downgrade and Logging Delivery Tampering
+description: |
+  REVIEW ONLY. Complements native AWS_LogTampering (which covers StopLogging/DeleteTrail/UpdateTrail)
+  without overlapping it: detects silent telemetry blind-spotting via PutEventSelectors/PutInsightSelectors
+  coverage reductions, CloudTrail Lake EventDataStore deletion/import halt, or S3 policy/lifecycle and
+  KMS key disabling/deletion affecting protected logging buckets/keys in AWS_ProtectedLoggingAssets.
+severity: High
+requiredDataConnectors:
+  - connectorId: AWSS3
+    dataTypes: [AWSCloudTrail]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [DefenseEvasion]
+relevantTechniques: [T1562]
+query: |
+  // REVIEW ONLY. Validate AWSCloudTrail schema first via discovery/D02-awscloudtrail-schema-and-dataevents-check.kql
+  let ProtectedLogging = _GetWatchlist('AWS_ProtectedLoggingAssets')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project LogAccountId=tostring(column_ifexists("AWSAccountId", "")), AssetIdentifier=tolower(tostring(column_ifexists("AssetIdentifier", ""))),
+      TrailOrPipelineName=tostring(column_ifexists("TrailOrPipelineName", ""));
+  AWSCloudTrail
+  | where TimeGenerated > ago(1h)
+  | where isempty(ErrorCode) and isempty(ErrorMessage) and isnotempty(AwsEventId)
+  | where EventSource in ("cloudtrail.amazonaws.com", "s3.amazonaws.com", "kms.amazonaws.com")
+  | where EventName in (
+      "PutEventSelectors", "PutInsightSelectors", "DeleteEventDataStore", "StopImport",
+      "UpdateEventDataStore", "PutBucketPolicy", "DeleteBucketPolicy", "PutBucketLifecycleConfiguration",
+      "DisableKey", "ScheduleKeyDeletion", "PutKeyPolicy")
+  | extend Req = parse_json(RequestParameters),
+      AWSAccountId = coalesce(RecipientAccountId, UserIdentityAccountId)
+  | extend TargetAsset = tolower(coalesce(
+      tostring(Req.trailName), tostring(Req.eventDataStore), tostring(Req.bucketName), tostring(Req.keyId), "")),
+      ReqText = tostring(RequestParameters)
+  | join kind=leftouter ProtectedLogging on $left.AWSAccountId == $right.LogAccountId and $left.TargetAsset == $right.AssetIdentifier
+  | extend TamperMode = case(
+      EventName == "PutEventSelectors" and (ReqText has "\"IncludeManagementEvents\":false" or ReqText has "\"ReadWriteType\":\"WriteOnly\"" or ReqText has "\"DataResources\":[]" or ReqText has "\"AdvancedEventSelectors\":[]"),
+          "CloudTrailSelectorCoverageReduction",
+      EventName in ("DeleteEventDataStore", "StopImport"),
+          "CloudTrailLakeDataStoreHalted",
+      EventName == "UpdateEventDataStore" and ReqText has "\"TerminationProtectionEnabled\":false",
+          "CloudTrailLakeProtectionDisabled",
+      EventSource == "s3.amazonaws.com" and isnotempty(TrailOrPipelineName),
+          "ProtectedLoggingBucketTampered",
+      EventSource == "kms.amazonaws.com" and isnotempty(TrailOrPipelineName),
+          "ProtectedLoggingKmsKeyTampered",
+      "")
+  | where isnotempty(TamperMode)
+  | where ingestion_time() > ago(15m)
+  | extend AccountName = tostring(split(UserIdentityArn, "/")[-1]),
+      DynamicSeverity = "Critical",
+      RequestParamsSummary = tostring(RequestParameters)
+  | project TimeGenerated, AwsEventId, AWSAccountId, AWSRegion, AccountName, UserIdentityArn,
+      EventSource, EventName, TargetAsset, TrailOrPipelineName, TamperMode, SourceIpAddress,
+      UserAgent, RequestParamsSummary, DynamicSeverity
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: AccountName
+      - identifier: CloudAppAccountId
+        columnName: AWSAccountId
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  AWSAccountId: AWSAccountId
+  AWSRegion: AWSRegion
+  UserIdentityArn: UserIdentityArn
+  TargetAsset: TargetAsset
+  TrailOrPipelineName: TrailOrPipelineName
+  TamperMode: TamperMode
+alertDetailsOverride:
+  alertDisplayNameFormat: "AWS logging defense evasion ({{TamperMode}}) on {{TargetAsset}}"
+  alertSeverityColumnName: DynamicSeverity
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [AWSAccountId, TamperMode]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

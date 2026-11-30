@@ -1,0 +1,91 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P1-04b - EKS Audit Risk Correlated with GuardDuty Container Findings or CloudTrail EKS Role Changes
+description: |
+  REVIEW ONLY. Optional second-stage EKS correlation joining suspicious Kubernetes audit actions
+  from AWSCloudWatch with AWSGuardDuty EKS/Container runtime findings on the same cluster/IP or
+  recent AWSCloudTrail EKS/IAM control-plane changes (AssociateAccessPolicy, CreateAccessEntry,
+  UpdateClusterConfig).
+severity: High
+requiredDataConnectors:
+  - connectorId: AWSS3
+    dataTypes: [AWSCloudWatch, AWSGuardDuty, AWSCloudTrail]
+queryFrequency: 15m
+queryPeriod: 2h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [PrivilegeEscalation, Execution]
+relevantTechniques: [T1609, T1078]
+query: |
+  // REVIEW ONLY. Validate EKS audit destination first via discovery/D07-eks-audit-discovery.kql.
+  let EksRisk = AWSCloudWatch
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where Message has "\"kind\":\"Event\"" and Message has "audit.k8s.io/"
+  | extend Audit = parse_json(Message)
+  | where tostring(Audit.stage) == "ResponseComplete" and toint(Audit.responseStatus.code) < 300
+  | extend Username = tostring(Audit.user.username),
+      Verb = tostring(Audit.verb),
+      Resource = tostring(Audit.objectRef.resource),
+      Subresource = tostring(Audit.objectRef.subresource),
+      ClusterName = coalesce(tostring(Audit.annotations["arn.amazonaws.com/cluster-name"]), extract(@"/aws/eks/([^/]+)/cluster", 1, Message), ""),
+      SourceIp = tostring(Audit.sourceIPs[0]),
+      ReqText = tostring(Audit.requestObject)
+  | where isnotempty(ClusterName)
+  | where (Resource == "pods" and Subresource in ("exec", "attach", "portforward"))
+      or (Resource in ("clusterrolebindings", "rolebindings") and Verb in ("create", "update", "patch"))
+      or (Resource == "pods" and ReqText has "\"privileged\":true")
+  | summarize FirstAuditUtc=min(TimeGenerated), K8sActions=make_set(strcat(Verb, ":", Resource, "/", Subresource), 10)
+      by ClusterName, Username, SourceIp;
+  let GdEks = AWSGuardDuty
+  | where TimeGenerated > ago(2h)
+  | summarize arg_max(TimeGenerated, *) by Id
+  | where tobool(ServiceDetails.archived) != true
+  | extend ClusterName = tostring(ResourceDetails.eksClusterDetails.name)
+  | where isnotempty(ClusterName)
+  | summarize GdFindings=make_set(ActivityType, 10), MaxGdSeverity=max(Severity), AWSAccountId=take_any(AccountId)
+      by ClusterName;
+  let EksControlPlane = AWSCloudTrail
+  | where TimeGenerated > ago(2h) and EventSource == "eks.amazonaws.com" and isempty(ErrorCode)
+  | where EventName in ("CreateAccessEntry", "AssociateAccessPolicy", "UpdateClusterConfig", "CreateAddon")
+  | extend ClusterName = tostring(parse_json(RequestParameters).name)
+  | where isnotempty(ClusterName)
+  | summarize EksApiChanges=make_set(EventName, 10), CtAccountId=take_any(RecipientAccountId)
+      by ClusterName;
+  EksRisk
+  | join kind=leftouter GdEks on ClusterName
+  | join kind=leftouter EksControlPlane on ClusterName
+  | where array_length(GdFindings) > 0 or array_length(EksApiChanges) > 0
+  | extend EffectiveAccountId = coalesce(AWSAccountId, CtAccountId, "UnknownAccount"),
+      K8sActionSummary = tostring(K8sActions),
+      GdSummary = tostring(coalesce(GdFindings, dynamic([]))),
+      EksApiSummary = tostring(coalesce(EksApiChanges, dynamic([])))
+  | project TimeGenerated=FirstAuditUtc, AWSAccountId=EffectiveAccountId, ClusterName,
+      AccountName=Username, SourceIpAddress=SourceIp, K8sActionSummary, GdSummary, EksApiSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: AccountName
+      - identifier: CloudAppAccountId
+        columnName: AWSAccountId
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  AWSAccountId: AWSAccountId
+  ClusterName: ClusterName
+  K8sActionSummary: K8sActionSummary
+  GuardDutyFindings: GdSummary
+  EksControlChanges: EksApiSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByCustomDetails: [AWSAccountId, ClusterName]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

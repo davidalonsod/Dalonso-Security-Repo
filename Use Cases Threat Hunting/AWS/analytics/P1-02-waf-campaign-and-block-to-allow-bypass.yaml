@@ -1,0 +1,95 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P1-02 - AWS WAF Attack Campaign and Block-to-Allow Bypass Candidate
+description: |
+  REVIEW ONLY. Net-new AWSWAF detection (native repo ships zero AWSWAF rules). Separates routine
+  blocked scanner noise from high-priority bypass candidates by detecting: (1) a ClientIp or
+  Ja3Fingerprint that triggers >= 15 SQLi/XSS/LFI/RCE WAF blocks on a WebACL+Host and subsequently
+  achieves ALLOW responses (HTTP 200-399) on non-static application URIs within 30 minutes; or
+  (2) coordinated distributed campaigns (>= 15 distinct IPs hitting one URI with exploit rules).
+  Excludes approved scanners/pentests in AWS_TrustedDomainsAndScanners.
+severity: High
+requiredDataConnectors:
+  - connectorId: AwsS3WafCcpDefinition
+    dataTypes: [AWSWAF]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess]
+relevantTechniques: [T1190]
+query: |
+  // REVIEW ONLY. Validate AWSWAF schema via discovery/D06 first.
+  let ApprovedScanners = _GetWatchlist('AWS_TrustedDomainsAndScanners')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("PatternType", "")) == "SourceIp"
+  | project IndicatorValue=tostring(column_ifexists("IndicatorValue", ""));
+  let WafEvents = materialize(
+      AWSWAF
+      | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+      | where ClientIp !in (ApprovedScanners)
+      | mv-apply Hdr = Headers on (
+          summarize HostHeader = take_anyif(tostring(Hdr.value), tolower(tostring(Hdr.name)) == "host")
+      )
+      | extend CleanUri = tostring(split(Uri, "?")[0]),
+          RuleSignals = strcat(TerminatingRuleId, " ", tostring(RuleGroupList), " ", tostring(NonTerminatingMatchingRules), " ", tostring(Labels))
+      | extend IsExploitSignature = RuleSignals matches regex @"(?i)(SQLi|XSS|CrossSiteScripting|LFI|PathTraversal|Traversal|CommandInjection|Log4j|RCE|AdminProtection|BadInputs)"
+      | project TimeGenerated, WebAclId, HttpSourceName, HttpSourceId, HostHeader=coalesce(HostHeader, "UnknownHost"),
+          CleanUri, ClientIp, Country, Ja3Fingerprint, Action, ResponseCodeSent, TerminatingRuleId, IsExploitSignature
+  );
+  let BlockBursts = WafEvents
+  | where Action == "BLOCK" and IsExploitSignature
+  | summarize FirstBlockUtc=min(TimeGenerated), LastBlockUtc=max(TimeGenerated),
+      BlockedExploitCount=count(), MatchedBlockRules=make_set(TerminatingRuleId, 10)
+      by WebAclId, HttpSourceId, HostHeader, ClientIp, Country, Ja3Fingerprint
+  | where BlockedExploitCount >= 15;
+  let SubsequentAllows = WafEvents
+  | where Action == "ALLOW" and ResponseCodeSent between (200 .. 399)
+  | where not(CleanUri matches regex @"(?i)\.(css|js|png|jpg|jpeg|svg|ico|woff2?)$")
+  | summarize FirstAllowUtc=min(TimeGenerated), LastAllowUtc=max(TimeGenerated),
+      AllowedAppRequests=count(), AllowedUris=make_set(CleanUri, 15)
+      by WebAclId, HttpSourceId, HostHeader, ClientIp;
+  let BypassCandidates = BlockBursts
+  | join kind=inner SubsequentAllows on WebAclId, HttpSourceId, HostHeader, ClientIp
+  | where LastAllowUtc between (FirstBlockUtc .. (LastBlockUtc + 30m))
+  | project TimeGenerated=LastAllowUtc, WebAclId, HttpSourceId, HostHeader, SourceIpAddress=ClientIp,
+      Country, Ja3Fingerprint, CampaignType="BlockToAllowBypassCandidate",
+      BlockedCountStr=tostring(BlockedExploitCount), AllowedCountStr=tostring(AllowedAppRequests),
+      RuleSummary=tostring(MatchedBlockRules), TargetUris=tostring(AllowedUris);
+  let DistributedSpray = WafEvents
+  | where IsExploitSignature
+  | summarize TimeGenerated=min(TimeGenerated), DistinctIps=dcount(ClientIp), TotalHits=count(),
+      AllowedHits=countif(Action == "ALLOW"), SampleIp=take_any(ClientIp), Countries=make_set(Country, 10),
+      MatchedRules=make_set(TerminatingRuleId, 10)
+      by WebAclId, HttpSourceId, HostHeader, CleanUri
+  | where DistinctIps >= 15 and TotalHits >= 150
+  | project TimeGenerated, WebAclId, HttpSourceId, HostHeader, SourceIpAddress=SampleIp,
+      Country=tostring(Countries[0]), Ja3Fingerprint="DistributedSources",
+      CampaignType="DistributedMultiIpWebExploitCampaign",
+      BlockedCountStr=tostring(TotalHits - AllowedHits), AllowedCountStr=tostring(AllowedHits),
+      RuleSummary=tostring(MatchedRules), TargetUris=CleanUri;
+  union BypassCandidates, DistributedSpray
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  WebAclId: WebAclId
+  HttpSourceId: HttpSourceId
+  HostHeader: HostHeader
+  CampaignType: CampaignType
+  BlockedRequests: BlockedCountStr
+  AllowedAppRequests: AllowedCountStr
+  RuleSummary: RuleSummary
+  TargetUris: TargetUris
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT2H
+    matchingMethod: Selected
+    groupByCustomDetails: [WebAclId, HostHeader, CampaignType]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

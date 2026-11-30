@@ -1,0 +1,100 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P1-01a - Route 53 DNS Tunneling, Subdomain Fan-Out and High NXDOMAIN Ratio (Single-Source)
+description: |
+  REVIEW ONLY. Net-new Route 53 Resolver behavioral heuristic rule (native Route 53 solution ships
+  zero analytics). Enforces minimum sample/volume thresholds so single high-entropy queries never
+  page analysts: detects workloads in AWSRoute53Resolver generating high unique-subdomain fan-out
+  with long/encoded leftmost labels (suspected DNS tunneling/exfil) OR high NXDOMAIN ratio across
+  many domains (suspected DGA), excluding trusted CDNs/scanners in AWS_TrustedDomainsAndScanners.
+severity: Medium
+requiredDataConnectors:
+  - connectorId: AWSRoute53ResolverCCPDefinition
+    dataTypes: [AWSRoute53Resolver]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [CommandAndControl, Exfiltration]
+relevantTechniques: [T1071, T1568]
+query: |
+  // REVIEW ONLY. Validate AWSRoute53Resolver schema via discovery/D05 first.
+  let TrustedDns = _GetWatchlist('AWS_TrustedDomainsAndScanners')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("PatternType", "")) in ("ParentDomain", "SourceIp")
+  | project PatternType=tostring(column_ifexists("PatternType", "")), IndicatorValue=tolower(tostring(column_ifexists("IndicatorValue", "")));
+  let TrustedDomains = TrustedDns | where PatternType == "ParentDomain" | project IndicatorValue;
+  let TrustedScanners = TrustedDns | where PatternType == "SourceIp" | project IndicatorValue;
+  let RawDns = materialize(
+      AWSRoute53Resolver
+      | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+      | where tolower(SrcAddr) !in (TrustedScanners)
+      | extend CleanQname = trim_end(@"\.", tolower(QueryName))
+      | where isnotempty(CleanQname) and not(CleanQname endswith ".amazonaws.com") and not(CleanQname endswith ".internal")
+      | extend Labels = split(CleanQname, ".")
+      | extend LabelCount = array_length(Labels)
+      | where LabelCount >= 2
+      | extend ParentDomain = strcat(tostring(Labels[LabelCount - 2]), ".", tostring(Labels[LabelCount - 1])),
+          LeftLabel = tostring(Labels[0]),
+          InstanceId = tostring(SrcIds.instance)
+      | where ParentDomain !in (TrustedDomains)
+  );
+  let TunnelingCandidates = RawDns
+  | extend LeftLen = strlen(LeftLabel),
+      HexOrDigitCount = countof(LeftLabel, @"[0-9a-f\-_]", "regex")
+  | summarize
+      TimeGenerated = min(TimeGenerated),
+      SampleCount = count(),
+      DistinctSubdomains = dcount(CleanQname),
+      AvgLabelLen = round(avg(todouble(LeftLen)), 1),
+      LongEncodedLabels = countif(LeftLen >= 28 and todouble(HexOrDigitCount) / todouble(max_of(LeftLen, 1)) >= 0.45),
+      TxtNullCount = countif(QueryType in~ ("TXT", "NULL", "CNAME")),
+      NxDomainCount = countif(Rcode =~ "NXDOMAIN")
+      by AccountId, Region, VpcId, SrcAddr, InstanceId, ParentDomain
+  | where SampleCount >= 60 and DistinctSubdomains >= 40 and (AvgLabelLen >= 24.0 or LongEncodedLabels >= 25 or TxtNullCount >= 30)
+  | extend HeuristicMode = "SuspectedDnsTunnelingSubdomainFanOut",
+      MetricSummary = strcat("Samples=", SampleCount, ";Subdomains=", DistinctSubdomains, ";AvgLabel=", AvgLabelLen, ";LongEncoded=", LongEncodedLabels);
+  let DgaCandidates = RawDns
+  | summarize
+      TimeGenerated = min(TimeGenerated),
+      SampleCount = count(),
+      NxDomainCount = countif(Rcode =~ "NXDOMAIN"),
+      DistinctParents = dcount(ParentDomain),
+      SampleParents = make_set(ParentDomain, 10)
+      by AccountId, Region, VpcId, SrcAddr, InstanceId
+  | extend NxRatio = todouble(NxDomainCount) / todouble(max_of(SampleCount, 1))
+  | where SampleCount >= 100 and NxDomainCount >= 70 and NxRatio >= 0.70 and DistinctParents >= 25
+  | extend ParentDomain = tostring(SampleParents[0]),
+      HeuristicMode = "SuspectedDgaHighNxDomainBurst",
+      MetricSummary = strcat("Samples=", SampleCount, ";NxDomains=", NxDomainCount, ";DistinctParents=", DistinctParents, ";NxRatio=", round(NxRatio, 2));
+  union TunnelingCandidates, DgaCandidates
+  | project TimeGenerated, AWSAccountId=AccountId, AWSRegion=Region, VpcId, SourceIpAddress=SrcAddr,
+      InstanceId, ParentDomain, HeuristicMode, MetricSummary
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: InstanceId
+customDetails:
+  AWSAccountId: AWSAccountId
+  AWSRegion: AWSRegion
+  VpcId: VpcId
+  InstanceId: InstanceId
+  ParentDomain: ParentDomain
+  HeuristicMode: HeuristicMode
+  MetricSummary: MetricSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [IP]
+    groupByCustomDetails: [AWSAccountId, VpcId, HeuristicMode]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

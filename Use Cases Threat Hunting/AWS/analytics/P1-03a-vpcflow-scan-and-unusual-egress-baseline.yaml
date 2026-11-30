@@ -1,0 +1,99 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P1-03a - VPC Flow Port/Host Scan and High-Byte Rare-Port Egress (Single-Source)
+description: |
+  REVIEW ONLY. Net-new AWSVPCFlow detection (native repo ships zero AWSVPCFlow rules). Detects:
+  (1) internal horizontal/vertical scans and REJECT connection bursts (>= 40 distinct ports or
+  >= 50 distinct internal hosts in 15m); and (2) high-volume external egress (>= 100 MB in 15m)
+  over non-standard ports to non-AWS internet destinations, excluding NAT gateways, load balancers,
+  and scanners in AWS_NetworkInfraAllowlist.
+severity: Medium
+requiredDataConnectors:
+  - connectorId: AWSS3
+    dataTypes: [AWSVPCFlow]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Discovery, Exfiltration]
+relevantTechniques: [T1046, T1048]
+query: |
+  // REVIEW ONLY. Validate AWSVPCFlow v2-v5 field population via discovery/D04 first.
+  // High-volume environments: point at AWS_VPCFlow_5m_CL (summary-rules/S04).
+  let InfraAllowlist = _GetWatchlist('AWS_NetworkInfraAllowlist')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project AllowEni=tostring(column_ifexists("InterfaceId", "")), AllowIp=tostring(column_ifexists("IpOrCidr", ""));
+  let ExcludedEnis = InfraAllowlist | where isnotempty(AllowEni) | project AllowEni;
+  let ExcludedIps = InfraAllowlist | where isnotempty(AllowIp) | project AllowIp;
+  let BaseFlows = materialize(
+      AWSVPCFlow
+      | where TimeGenerated > ago(30m) and ingestion_time() > ago(15m)
+      | where LogStatus == "OK"
+      | where InterfaceId !in (ExcludedEnis) and SrcAddr !in (ExcludedIps)
+      | extend OrigSrc = iff(isnotempty(PktSrcAddr), PktSrcAddr, SrcAddr),
+          OrigDst = iff(isnotempty(PktDstAddr), PktDstAddr, DstAddr)
+      | where isnotnull(parse_ipv4(OrigSrc)) and isnotnull(parse_ipv4(OrigDst))
+  );
+  let InternalScans = BaseFlows
+  | where ipv4_is_private(OrigSrc) and ipv4_is_private(OrigDst)
+  | summarize TimeGenerated=min(TimeGenerated), DistinctDstIps=dcount(OrigDst),
+      DistinctDstPorts=dcount(DstPort), RejectCount=countif(Action == "REJECT"),
+      TotalFlows=count(), TotalBytes=sum(Bytes), SampleDstIp=take_any(OrigDst),
+      SamplePort=take_any(DstPort), SampleProto=take_any(Protocol)
+      by bin(TimeGenerated, 15m), AccountId, Region, VpcId, SubnetId, InterfaceId, InstanceId, OrigSrc
+  | where (DistinctDstPorts >= 40 and RejectCount >= 30) or (DistinctDstIps >= 50 and RejectCount >= 40)
+  | project TimeGenerated, AWSAccountId=AccountId, AWSRegion=Region, VpcId, SubnetId, InterfaceId,
+      InstanceId, SourceIpAddress=OrigSrc, DestinationIpAddress=SampleDstIp,
+      DstPortStr=tostring(SamplePort), ProtocolStr=tostring(SampleProto), Action="REJECT_BURST",
+      BytesStr=tostring(TotalBytes), PacketsOrFlowsStr=tostring(TotalFlows),
+      DetectionPattern=strcat("InternalScan(DstIps=", DistinctDstIps, ",DstPorts=", DistinctDstPorts, ",Rejects=", RejectCount, ")");
+  let RarePortLargeEgress = BaseFlows
+  | where Action == "ACCEPT" and (isempty(FlowDirection) or FlowDirection == "egress")
+  | where ipv4_is_private(OrigSrc) and ipv4_is_private(OrigDst) == false
+  | where isempty(PktDstAwsService)
+  | where DstPort !in (80, 443, 123, 53) and DstPort < 32768
+  | summarize TimeGenerated=min(TimeGenerated), TotalBytes=sum(Bytes), TotalPackets=sum(Packets),
+      FlowCount=count()
+      by bin(TimeGenerated, 15m), AccountId, Region, VpcId, SubnetId, InterfaceId, InstanceId,
+         OrigSrc, OrigDst, DstPort, Protocol
+  | where TotalBytes >= 104857600
+  | project TimeGenerated, AWSAccountId=AccountId, AWSRegion=Region, VpcId, SubnetId, InterfaceId,
+      InstanceId, SourceIpAddress=OrigSrc, DestinationIpAddress=OrigDst,
+      DstPortStr=tostring(DstPort), ProtocolStr=tostring(Protocol), Action="ACCEPT",
+      BytesStr=tostring(TotalBytes), PacketsOrFlowsStr=tostring(TotalPackets),
+      DetectionPattern="HighVolumeRarePortInternetEgress";
+  union InternalScans, RarePortLargeEgress
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: DestinationIpAddress
+customDetails:
+  AWSAccountId: AWSAccountId
+  AWSRegion: AWSRegion
+  VpcId: VpcId
+  SubnetId: SubnetId
+  InterfaceId: InterfaceId
+  InstanceId: InstanceId
+  DstPort: DstPortStr
+  Protocol: ProtocolStr
+  Action: Action
+  TotalBytes: BytesStr
+  PacketsOrFlows: PacketsOrFlowsStr
+  DetectionPattern: DetectionPattern
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT2H
+    matchingMethod: Selected
+    groupByEntities: [IP]
+    groupByCustomDetails: [AWSAccountId, VpcId, DetectionPattern]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

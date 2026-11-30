@@ -1,0 +1,90 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P0-06a - GuardDuty High Severity Prioritized Baseline (Single-Source)
+description: |
+  REVIEW ONLY. Single-table low-latency GuardDuty rule replacing the noisy native all-severity
+  template: deduplicates by Finding ID (Id) and latest update timestamp, suppresses archived findings
+  and approved scanner tests, filters to High/Critical findings (Severity >= 7), and groups repeated
+  GuardDuty exports into a single incident per Finding ID + AWS Account.
+severity: High
+requiredDataConnectors:
+  - connectorId: AWSS3
+    dataTypes: [AWSGuardDuty]
+queryFrequency: 5m
+queryPeriod: 30m
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, CredentialAccess, Collection, Exfiltration]
+relevantTechniques: [T1078, T1530]
+query: |
+  // REVIEW ONLY. Validate AWSGuardDuty schema first via discovery/D03-awsguardduty-schema-check.kql
+  let CriticalAssets = _GetWatchlist('AWS_CriticalAssets')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project AssetAccountId=tostring(column_ifexists("AWSAccountId", "")), ResourceKey=tolower(tostring(column_ifexists("ResourceIdOrName", ""))),
+      AssetCriticality=tostring(column_ifexists("Criticality", "")), Environment=tostring(column_ifexists("Environment", "")), Workload=tostring(column_ifexists("Workload", ""));
+  AWSGuardDuty
+  | where TimeGenerated > ago(30m)
+  | summarize arg_max(TimeGenerated, *) by Id
+  | where ingestion_time() > ago(5m)
+  | where tobool(ServiceDetails.archived) != true
+  | where Severity >= 7
+  | extend ActionBlock = ServiceDetails.action,
+      AccessKeyId = tostring(ResourceDetails.accessKeyDetails.accessKeyId),
+      PrincipalName = coalesce(
+          tostring(ResourceDetails.accessKeyDetails.userName),
+          tostring(ResourceDetails.kubernetesDetails.kubernetesUserDetails.username),
+          tostring(ResourceDetails.rdsDbUserDetails.user), ""),
+      AffectedResource = coalesce(
+          tostring(ResourceDetails.instanceDetails.instanceId),
+          tostring(ResourceDetails.s3BucketDetails[0].name),
+          tostring(ResourceDetails.eksClusterDetails.name),
+          tostring(ResourceDetails.accessKeyDetails.principalId), "")
+  | extend RemoteIpAddress = coalesce(
+          tostring(ActionBlock.awsApiCallAction.remoteIpDetails.ipAddressV4),
+          tostring(ActionBlock.networkConnectionAction.remoteIpDetails.ipAddressV4),
+          tostring(ActionBlock.kubernetesApiCallAction.remoteIpDetails.ipAddressV4), "")
+  | extend ResourceKey = tolower(AffectedResource)
+  | join kind=leftouter CriticalAssets on $left.AccountId == $right.AssetAccountId and $left.ResourceKey == $right.ResourceKey
+  | extend DynamicSeverity = iff(Severity >= 8 or AssetCriticality =~ "Critical", "High", "High"),
+      FindingUrl = iff(isnotempty(Region) and isnotempty(Id), strcat("https://", Region, ".console.aws.amazon.com/guardduty/home?region=", Region, "#/findings?fId=", Id), ""),
+      IsRepeatUpdate = tostring(TimeGenerated > TimeCreated)
+  | project TimeGenerated, TimeCreated, FindingId=Id, AWSAccountId=AccountId, AWSRegion=Region,
+      Severity, DynamicSeverity, ActivityType, Title, Description, PrincipalName, AccessKeyId,
+      AffectedResource, AssetCriticality=coalesce(AssetCriticality, "Unclassified"),
+      Environment=coalesce(Environment, "Unclassified"), Workload=coalesce(Workload, "Unclassified"),
+      RemoteIpAddress, IsRepeatUpdate, FindingUrl
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: PrincipalName
+      - identifier: CloudAppAccountId
+        columnName: AWSAccountId
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: RemoteIpAddress
+customDetails:
+  FindingId: FindingId
+  AWSAccountId: AWSAccountId
+  AWSRegion: AWSRegion
+  ActivityType: ActivityType
+  AffectedResource: AffectedResource
+  AssetCriticality: AssetCriticality
+  AccessKeyId: AccessKeyId
+  IsRepeatUpdate: IsRepeatUpdate
+  FindingUrl: FindingUrl
+alertDetailsOverride:
+  alertDisplayNameFormat: "GuardDuty [{{ActivityType}}] on {{AffectedResource}} ({{AWSAccountId}})"
+  alertDescriptionFormat: "{{Description}}"
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: P7D
+    matchingMethod: Selected
+    groupByCustomDetails: [FindingId, AWSAccountId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

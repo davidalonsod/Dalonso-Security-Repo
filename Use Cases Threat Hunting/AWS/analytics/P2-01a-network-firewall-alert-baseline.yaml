@@ -1,0 +1,73 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P2-01a - AWS Network Firewall High-Severity Alert and Allowed Threat Signature (Single-Source)
+description: |
+  REVIEW ONLY. Single-source baseline rule for AWSNetworkFirewallAlert (native NetworkFirewall
+  solution ships only the connector and zero detections). Prioritizes Suricata Severity 1-2 alerts
+  or threat signatures where VerdictAction/AlertAction allowed traffic through, suppressing noisy
+  signature IDs via AWS_TrustedDomainsAndScanners. Note: AWSNetworkFirewallAlert does not carry
+  AccountId/VpcId columns natively; map FirewallName via AWS_CriticalAssets.
+severity: High
+requiredDataConnectors:
+  - connectorId: AwsNetworkFirewallCcpDefinition
+    dataTypes: [AWSNetworkFirewallAlert]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [CommandAndControl, Exfiltration]
+relevantTechniques: [T1071]
+query: |
+  // REVIEW ONLY. Validate AWSNetworkFirewallAlert schema via discovery/D08 first.
+  let SuppressedSignatures = _GetWatchlist('AWS_TrustedDomainsAndScanners')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("PatternType", "")) == "SuricataSid"
+  | project tostring(column_ifexists("IndicatorValue", ""));
+  let FirewallMap = _GetWatchlist('AWS_CriticalAssets')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("ResourceType", "")) == "NetworkFirewall"
+  | project FirewallKey=tolower(tostring(column_ifexists("ResourceIdOrName", ""))), AWSAccountId=tostring(column_ifexists("AWSAccountId", "")),
+      VpcId=tostring(column_ifexists("VpcId", "")), Environment=tostring(column_ifexists("Environment", ""));
+  AWSNetworkFirewallAlert
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where SignatureId !in (SuppressedSignatures)
+  | where Severity in ("1", "2", "High", "Critical") or AlertAction =~ "allowed" or VerdictAction =~ "pass"
+  | extend FirewallKey = tolower(FirewallName)
+  | join kind=leftouter FirewallMap on FirewallKey
+  | summarize TimeGenerated=min(TimeGenerated), HitCount=count(), SampleSni=take_any(Sni),
+      Categories=make_set(Category, 5), Verdicts=make_set(VerdictAction, 5)
+      by FirewallName, AvailabilityZone, SrcIp, DestIp, DestPort, Proto, SignatureId, Signature,
+         Severity, AWSAccountId=coalesce(AWSAccountId, "MapFirewallInWatchlist"),
+         VpcId=coalesce(VpcId, "MapFirewallInWatchlist")
+  | extend HitCountStr = tostring(HitCount),
+      VerdictSummary = tostring(Verdicts)
+  | project TimeGenerated, AWSAccountId, VpcId, FirewallName, AvailabilityZone,
+      SourceIpAddress=SrcIp, DestinationIpAddress=DestIp, DestPort, Proto,
+      SignatureId, Signature, Severity, SampleSni, HitCountStr, VerdictSummary
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: DestinationIpAddress
+customDetails:
+  AWSAccountId: AWSAccountId
+  VpcId: VpcId
+  FirewallName: FirewallName
+  SignatureId: SignatureId
+  Signature: Signature
+  SampleSni: SampleSni
+  HitCount: HitCountStr
+  VerdictSummary: VerdictSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT2H
+    matchingMethod: Selected
+    groupByCustomDetails: [FirewallName, SignatureId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

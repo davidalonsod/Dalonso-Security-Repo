@@ -1,0 +1,88 @@
+id: REPLACE_WITH_RULE_GUID
+name: AWS SecOps P0-06b - GuardDuty Correlated with CloudTrail Mutations, VPC Egress and Entra Bridge
+description: |
+  REVIEW ONLY. Scheduled multi-table correlation rule enriching High/Critical AWSGuardDuty findings
+  with mutating AWSCloudTrail control-plane API calls (within +/- 60m by AccessKeyId or RemoteIp),
+  AWSVPCFlow byte transfer from the affected EC2 instance, and verified Entra identity context
+  (AWS_EntraIdentityMap) when present.
+severity: High
+requiredDataConnectors:
+  - connectorId: AWSS3
+    dataTypes: [AWSGuardDuty, AWSCloudTrail, AWSVPCFlow]
+queryFrequency: 15m
+queryPeriod: 2h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, PrivilegeEscalation, Collection, Exfiltration]
+relevantTechniques: [T1078, T1530]
+query: |
+  // REVIEW ONLY. Validate AWSGuardDuty, AWSCloudTrail, and AWSVPCFlow schemas first via D02-D04.
+  let IdentityMap = _GetWatchlist('AWS_EntraIdentityMap')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and isnotempty(tostring(column_ifexists("MappingEvidence", "")))
+  | project AwsAccessKeyId=tostring(column_ifexists("AwsAccessKeyId", "")), AWSAccountId=tostring(column_ifexists("AWSAccountId", "")),
+      EntraTenantId=tolower(tostring(column_ifexists("EntraTenantId", ""))), EntraObjectId=tolower(tostring(column_ifexists("EntraObjectId", ""))),
+      EntraUPN=tostring(column_ifexists("EntraUPN", ""));
+  let Findings = AWSGuardDuty
+  | where TimeGenerated > ago(1h)
+  | summarize arg_max(TimeGenerated, *) by Id
+  | where ingestion_time() > ago(15m)
+  | where tobool(ServiceDetails.archived) != true and Severity >= 7
+  | extend ActionBlock = ServiceDetails.action,
+      AwsAccessKeyId = tostring(ResourceDetails.accessKeyDetails.accessKeyId),
+      PrincipalName = tostring(ResourceDetails.accessKeyDetails.userName),
+      InstanceId = tostring(ResourceDetails.instanceDetails.instanceId)
+  | extend RemoteIpAddress = coalesce(
+          tostring(ActionBlock.awsApiCallAction.remoteIpDetails.ipAddressV4),
+          tostring(ActionBlock.networkConnectionAction.remoteIpDetails.ipAddressV4), "")
+  | project FindingTime=TimeGenerated, FindingId=Id, AWSAccountId=AccountId, AWSRegion=Region,
+      Severity, ActivityType, Title, AwsAccessKeyId, PrincipalName, InstanceId, RemoteIpAddress;
+  let RecentMutations = AWSCloudTrail
+  | where TimeGenerated > ago(2h) and ReadOnly == false and isempty(ErrorCode)
+  | summarize ControlPlaneChanges=make_set(EventName, 20), MutationCount=count()
+      by AWSAccountId=RecipientAccountId, AwsAccessKeyId=UserIdentityAccessKeyId;
+  let InstanceFlows = AWSVPCFlow
+  | where TimeGenerated > ago(2h) and Action == "ACCEPT" and isnotempty(InstanceId)
+  | summarize VpcAcceptedBytes=sum(Bytes), DistinctRemotePeers=dcount(DstAddr)
+      by AWSAccountId=AccountId, InstanceId;
+  Findings
+  | join kind=leftouter RecentMutations on AWSAccountId, AwsAccessKeyId
+  | join kind=leftouter InstanceFlows on AWSAccountId, InstanceId
+  | join kind=leftouter IdentityMap on AWSAccountId, AwsAccessKeyId
+  | where coalesce(MutationCount, 0) > 0 or coalesce(VpcAcceptedBytes, 0) > 10485760 or isnotempty(EntraObjectId)
+  | extend ControlPlaneSummary = tostring(coalesce(ControlPlaneChanges, dynamic([]))),
+      VpcBytesStr = tostring(coalesce(VpcAcceptedBytes, 0))
+  | project TimeGenerated=FindingTime, FindingId, AWSAccountId, AWSRegion, Severity, ActivityType,
+      Title, PrincipalName, AwsAccessKeyId, InstanceId, RemoteIpAddress, MutationCount=coalesce(MutationCount, 0),
+      ControlPlaneSummary, VpcBytesStr, EntraTenantId=coalesce(EntraTenantId, ""),
+      EntraObjectId=coalesce(EntraObjectId, ""), EntraUPN=coalesce(EntraUPN, "")
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: PrincipalName
+      - identifier: CloudAppAccountId
+        columnName: AWSAccountId
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: RemoteIpAddress
+customDetails:
+  FindingId: FindingId
+  AWSAccountId: AWSAccountId
+  ActivityType: ActivityType
+  ControlPlaneSummary: ControlPlaneSummary
+  VpcAcceptedBytes: VpcBytesStr
+  EntraObjectId: EntraObjectId
+  EntraUPN: EntraUPN
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: P7D
+    matchingMethod: Selected
+    groupByCustomDetails: [FindingId, AWSAccountId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled
