@@ -1,0 +1,20 @@
+// REVIEW ONLY - Mandatory Step 1: AWSWAF Schema, Header Casing & RuleGroupList Structure Discovery
+// Validates how Host/User-Agent appear inside Headers dynamic array and whether NonTerminatingMatchingRules
+// / Labels / Ja3Fingerprint are populated in the current AWS S3 WAF CCF connector version.
+AWSWAF
+| where TimeGenerated > ago(24h)
+| extend HttpReqKeys = bag_keys(HttpRequest),
+    TermRuleKeys = bag_keys(TerminatingRule),
+    HeaderSample = iff(array_length(Headers) > 0, bag_keys(Headers[0]), dynamic([]))
+| summarize
+    Requests = count(),
+    Actions = make_set(Action, 10),
+    SourceTypes = make_set(HttpSourceName, 10),
+    HasJa3Pct = round(100.0 * countif(isnotempty(column_ifexists("Ja3Fingerprint", ""))) / count(), 1),
+    HasLabelsPct = round(100.0 * countif(array_length(Labels) > 0) / count(), 1),
+    ObservedHttpReqKeys = make_set(HttpReqKeys, 30),
+    ObservedHeaderObjKeys = make_set(HeaderSample, 10),
+    ObservedTermRuleKeys = make_set(TermRuleKeys, 20)
+    by WebAclId, HttpSourceId
+| order by Requests desc
+| take 200

@@ -1,0 +1,27 @@
+// REVIEW ONLY - Mandatory Step 1: AWSCloudTrail Schema, Dynamic Bag Keys & Data-Event Selector Discovery
+// Run parts A, B, and C separately in Log Analytics during pre-deployment validation.
+
+// --- Part A: Exact column names and types (detects legacy AWS vs AWSS3/CCF DCR variations) ---
+AWSCloudTrail
+| getschema
+| project ColumnName, ColumnOrdinal, DataType, ColumnType
+| take 200;
+
+// --- Part B: Inspect dynamic JSON keys in RequestParameters, ResponseElements, AdditionalEventData ---
+// Comment out Part A above when running Part B interactively.
+// AWSCloudTrail
+// | where TimeGenerated > ago(24h)
+// | where EventName in ("ConsoleLogin", "AssumeRole", "PutEventSelectors", "GetObject", "UpdateAssumeRolePolicy")
+// | extend ReqKeys = bag_keys(todynamic(column_ifexists("RequestParameters", "{}")))
+// | extend RespKeys = bag_keys(todynamic(column_ifexists("ResponseElements", "{}")))
+// | extend AddKeys = bag_keys(todynamic(column_ifexists("AdditionalEventData", "{}")))
+// | summarize SampleCount=count(), ObservedReqKeys=make_set(ReqKeys, 50), ObservedRespKeys=make_set(RespKeys, 50), ObservedAddKeys=make_set(AddKeys, 50) by EventSource, EventName, ManagementEvent
+// | take 100
+
+// --- Part C: Verify whether S3 and Bedrock DATA events (ManagementEvent == false) are actually ingested ---
+// AWSCloudTrail
+// | where TimeGenerated > ago(7d)
+// | summarize ManagementEvents=countif(ManagementEvent == true), DataEvents=countif(ManagementEvent == false),
+//     S3GetObjectEvents=countif(EventSource == "s3.amazonaws.com" and EventName == "GetObject"),
+//     BedrockRuntimeEvents=countif(EventSource == "bedrock-runtime.amazonaws.com")
+//     by RecipientAccountId, AWSRegion

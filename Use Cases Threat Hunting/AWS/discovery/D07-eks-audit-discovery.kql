@@ -1,0 +1,29 @@
+// REVIEW ONLY - Mandatory Step 1: EKS Audit Destination Table & Kubernetes Audit Schema Discovery (P1-4 / 8.9)
+// IMPORTANT: Microsoft Sentinel does NOT have a fixed built-in AWSEKSAudit table. EKS control-plane audit logs
+// (/aws/eks/<cluster>/cluster) land either in AWSCloudWatch (JSON in Message) or a custom DCR table (*EKS*_CL).
+// Run this discovery query FIRST to locate your EKS audit stream and inspect its exact JSON keys!
+AWSCloudWatch
+| where TimeGenerated > ago(24h)
+| where Message has "\"kind\":\"Event\"" and Message has "audit.k8s.io/"
+| extend ParsedAudit = parse_json(Message)
+| extend TopKeys = bag_keys(ParsedAudit),
+    UserKeys = bag_keys(ParsedAudit.user),
+    ObjectRefKeys = bag_keys(ParsedAudit.objectRef),
+    AnnotationsKeys = bag_keys(ParsedAudit.annotations)
+| project
+    TimeGenerated,
+    ApiVersion = tostring(ParsedAudit.apiVersion),
+    Stage = tostring(ParsedAudit.stage),
+    Verb = tostring(ParsedAudit.verb),
+    Username = tostring(ParsedAudit.user.username),
+    Resource = tostring(ParsedAudit.objectRef.resource),
+    Subresource = tostring(ParsedAudit.objectRef.subresource),
+    Namespace = tostring(ParsedAudit.objectRef.namespace),
+    SourceIPs = tostring(ParsedAudit.sourceIPs),
+    UserAgent = tostring(ParsedAudit.userAgent),
+    ResponseCode = toint(ParsedAudit.responseStatus.code),
+    TopKeys,
+    UserKeys,
+    ObjectRefKeys,
+    AnnotationsKeys
+| take 50

@@ -1,0 +1,24 @@
+// REVIEW ONLY - Mandatory Step 1: AWSGuardDuty Schema, Severity Type & Dynamic Payload Discovery
+// Validates whether Severity is int vs real, whether archived findings are exported, and inspects
+// ResourceDetails / ServiceDetails bag_keys() across finding families before enabling P0-06a / P0-06b.
+AWSGuardDuty
+| where TimeGenerated > ago(7d)
+| extend ResKeys = bag_keys(ResourceDetails),
+    SvcKeys = bag_keys(ServiceDetails),
+    ActionKeys = bag_keys(ServiceDetails.action),
+    ArchivedFlag = tostring(ServiceDetails.archived),
+    ResourceType = tostring(ResourceDetails.resourceType)
+| summarize
+    Rows = count(),
+    DistinctFindings = count_distinct(Id),
+    DuplicateRatio = round(todouble(count()) / todouble(max_of(count_distinct(Id), 1)), 2),
+    MinSeverity = min(Severity),
+    MaxSeverity = max(Severity),
+    ArchivedStates = make_set(ArchivedFlag, 10),
+    ResourceTypes = make_set(ResourceType, 25),
+    ObservedResKeys = make_set(ResKeys, 50),
+    ObservedSvcKeys = make_set(SvcKeys, 50),
+    ObservedActionKeys = make_set(ActionKeys, 25)
+    by AccountId, Region
+| order by Rows desc
+| take 200

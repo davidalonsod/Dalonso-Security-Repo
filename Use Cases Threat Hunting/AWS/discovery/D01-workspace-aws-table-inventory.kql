@@ -1,0 +1,27 @@
+// REVIEW ONLY - Mandatory Step 1: Workspace AWS & Cross-Cloud Table Inventory & Freshness Discovery
+// Purpose: Validate which AWS S3/CCF, Entra ID, Defender XDR, and custom (_CL) tables are connected,
+// populated, and within expected ingestion latency before enabling scheduled/NRT detections.
+// Note: Uses union isfuzzy=true ONLY for discovery so missing optional tables do not abort inventory.
+union isfuzzy=true withsource=DiscoveredTable
+    (AWSCloudTrail | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time(), AccountHint=coalesce(RecipientAccountId, UserIdentityAccountId, ""), RegionHint=AWSRegion, BilledBytes=_BilledSize),
+    (AWSGuardDuty | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time(), AccountHint=AccountId, RegionHint=Region, BilledBytes=_BilledSize),
+    (AWSVPCFlow | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time(), AccountHint=AccountId, RegionHint=Region, BilledBytes=_BilledSize),
+    (AWSRoute53Resolver | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time(), AccountHint=AccountId, RegionHint=Region, BilledBytes=_BilledSize),
+    (AWSWAF | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time(), AccountHint=WebAclId, RegionHint=HttpSourceName, BilledBytes=_BilledSize),
+    (AWSNetworkFirewallAlert | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time(), AccountHint=FirewallName, RegionHint=AvailabilityZone, BilledBytes=_BilledSize),
+    (AWSNetworkFirewallFlow | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time(), AccountHint=FirewallName, RegionHint=AvailabilityZone, BilledBytes=_BilledSize),
+    (AWSCloudWatch | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time(), AccountHint="InspectMessageJson", RegionHint="InspectMessageJson", BilledBytes=_BilledSize),
+    (SentinelHealth | where TimeGenerated > ago(7d) and SentinelResourceType == "DataConnector" | project TimeGenerated, IngestTime=ingestion_time(), AccountHint=SentinelResourceName, RegionHint=Status, BilledBytes=_BilledSize)
+| summarize
+    Events7d = count(),
+    LastEventUtc = max(TimeGenerated),
+    LastIngestUtc = max(IngestTime),
+    FreshnessMinutes = round(datetime_diff('second', now(), max(TimeGenerated)) / 60.0, 1),
+    MedianIngestLagMinutes = round(percentile(datetime_diff('second', IngestTime, TimeGenerated), 50) / 60.0, 1),
+    P95IngestLagMinutes = round(percentile(datetime_diff('second', IngestTime, TimeGenerated), 95) / 60.0, 1),
+    DistinctAccountsOrScopes = count_distinct(AccountHint),
+    DistinctRegionsOrZones = count_distinct(RegionHint),
+    EstimatedBillableGB7d = round(sum(BilledBytes) / 1073741824.0, 3)
+    by DiscoveredTable
+| order by DiscoveredTable asc
+| take 100
