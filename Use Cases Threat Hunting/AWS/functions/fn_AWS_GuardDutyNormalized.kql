@@ -1,0 +1,41 @@
+// REVIEW ONLY - Reusable Workspace Function Spec: fn_AWS_GuardDutyNormalized
+// Purpose: Deduplicates GuardDuty findings by Finding ID (Id) + latest TimeGenerated, filters archived findings,
+// and normalizes affected resource, principal, access key, and network attributes across finding schemas.
+let Lookback = 24h;
+AWSGuardDuty
+| where TimeGenerated > ago(Lookback)
+| summarize arg_max(TimeGenerated, *) by Id
+| extend Archived = tobool(ServiceDetails.archived)
+| where Archived != true
+| extend Tokens = split(ActivityType, ":")
+| extend ThreatPurpose = tostring(Tokens[0]),
+    SubTokens = split(tostring(Tokens[1]), "/")
+| extend ResourceTypeAffected = tostring(SubTokens[0]),
+    ThreatFamilyName = tostring(split(tostring(SubTokens[1]), ".")[0]),
+    ResourceTypeDetail = tostring(ResourceDetails.resourceType),
+    AccessKeyId = tostring(ResourceDetails.accessKeyDetails.accessKeyId),
+    PrincipalName = coalesce(
+        tostring(ResourceDetails.accessKeyDetails.userName),
+        tostring(ResourceDetails.kubernetesDetails.kubernetesUserDetails.username),
+        tostring(ResourceDetails.rdsDbUserDetails.user),
+        ""),
+    InstanceId = tostring(ResourceDetails.instanceDetails.instanceId),
+    S3BucketName = tostring(ResourceDetails.s3BucketDetails[0].name),
+    EksClusterName = tostring(ResourceDetails.eksClusterDetails.name),
+    ActionBlock = ServiceDetails.action
+| extend RemoteIp = coalesce(
+    tostring(ActionBlock.awsApiCallAction.remoteIpDetails.ipAddressV4),
+    tostring(ActionBlock.networkConnectionAction.remoteIpDetails.ipAddressV4),
+    tostring(ActionBlock.kubernetesApiCallAction.remoteIpDetails.ipAddressV4),
+    tostring(ActionBlock.rdsLoginAttemptAction.remoteIpDetails.ipAddressV4),
+    ""),
+    LocalIp = tostring(ActionBlock.networkConnectionAction.localIpDetails.ipAddressV4),
+    SeverityBand = case(Severity >= 7, "High", Severity >= 4, "Medium", "Low"),
+    IsRepeatOccurrence = (TimeGenerated > TimeCreated),
+    FindingAgeHours = round(datetime_diff('minute', now(), TimeCreated) / 60.0, 1),
+    FindingUrl = iff(isnotempty(Region) and isnotempty(Id), strcat("https://", Region, ".console.aws.amazon.com/guardduty/home?region=", Region, "#/findings?fId=", Id), "")
+| project TimeGenerated, TimeCreated, IngestTime=ingestion_time(), FindingId=Id, FindingArn=Arn, AccountId, Region,
+    Severity, SeverityBand, ActivityType, Title, Description, ThreatPurpose, ResourceTypeAffected, ThreatFamilyName,
+    ResourceTypeDetail, PrincipalName, AccessKeyId, InstanceId, S3BucketName, EksClusterName, RemoteIp, LocalIp,
+    IsRepeatOccurrence, FindingAgeHours, FindingUrl
+| take 2000

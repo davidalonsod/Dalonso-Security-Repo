@@ -1,0 +1,42 @@
+// REVIEW ONLY - Reusable Workspace Function Spec: fn_AWS_SourceAvailabilityContract
+// Purpose: Implements the workbook & operational availability contract so panels explicitly surface
+// NOT_CONNECTED / CONNECTOR_ERROR / NO_DATA / DELAYED / HEALTHY instead of rendering empty silently.
+let ExpectedSources = _GetWatchlist('AWS_SourceSlaConfig')
+| where tolower(tostring(column_ifexists("Enabled", ""))) == "true"
+| project SourceTable=tostring(column_ifexists("SourceTable", "")), ConnectorNamePattern=tostring(column_ifexists("ConnectorNamePattern", "")),
+    ExpectedFreshnessMinutes=todouble(column_ifexists("ExpectedFreshnessMinutes", "")), ZeroVolumeAlertMinutes=todouble(column_ifexists("ZeroVolumeAlertMinutes", ""));
+let ObservedTelemetry = union isfuzzy=true withsource=SourceTable
+    (AWSCloudTrail | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time()),
+    (AWSGuardDuty | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time()),
+    (AWSVPCFlow | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time()),
+    (AWSRoute53Resolver | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time()),
+    (AWSWAF | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time()),
+    (AWSNetworkFirewallAlert | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time()),
+    (AWSCloudWatch | where TimeGenerated > ago(7d) | project TimeGenerated, IngestTime=ingestion_time())
+| summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)),
+    LastEventUtc=max(TimeGenerated), LastIngestUtc=max(IngestTime),
+    P95IngestLagMin=round(percentile(datetime_diff('second', IngestTime, TimeGenerated), 95) / 60.0, 1)
+    by SourceTable;
+let ConnectorFailures = SentinelHealth
+| where TimeGenerated > ago(24h) and SentinelResourceType == "DataConnector"
+| where Status in ("Failure", "Warning", "Partial Success")
+| summarize HealthErrors24h=count(), LastErrorUtc=max(TimeGenerated), Reasons=make_set(Reason, 10)
+    by SentinelResourceName, SentinelResourceKind;
+ExpectedSources
+| join kind=leftouter ObservedTelemetry on SourceTable
+| extend FreshnessMin = iff(isnull(LastEventUtc), 999999.0, round(datetime_diff('second', now(), LastEventUtc) / 60.0, 1)),
+    DummyKey = 1
+| join kind=leftouter (
+    ConnectorFailures
+    | summarize TotalAwsConnectorErrors24h=sum(HealthErrors24h), ConnectorErrorReasons=make_set(Reasons, 10)
+        by DummyKey=1
+) on DummyKey
+| extend AvailabilityState = case(
+    isnull(Events7d) or Events7d == 0, iff(coalesce(TotalAwsConnectorErrors24h, 0) > 0, "CONNECTOR_ERROR", "NOT_CONNECTED"),
+    FreshnessMin > ZeroVolumeAlertMinutes, iff(coalesce(TotalAwsConnectorErrors24h, 0) > 0, "CONNECTOR_ERROR", "NO_DATA"),
+    FreshnessMin > ExpectedFreshnessMinutes or P95IngestLagMin > ExpectedFreshnessMinutes, "DELAYED",
+    "HEALTHY")
+| project SourceTable, AvailabilityState, Events24h=coalesce(Events24h, 0), LastEventUtc, LastIngestUtc,
+    FreshnessMin, P95IngestLagMin, ExpectedFreshnessMinutes, ZeroVolumeAlertMinutes,
+    TotalAwsConnectorErrors24h=coalesce(TotalAwsConnectorErrors24h, 0), ConnectorErrorReasons
+| take 100

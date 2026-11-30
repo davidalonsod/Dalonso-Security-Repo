@@ -1,0 +1,30 @@
+// REVIEW ONLY - Reusable Workspace Function Spec: fn_AWS_EKSAuditNormalized
+// Purpose: Normalizes Kubernetes audit.k8s.io/v1 JSON delivered via AWSCloudWatch (/aws/eks/<cluster>/cluster).
+// Validate actual destination table first using discovery/D07-eks-audit-discovery.kql.
+let Lookback = 24h;
+AWSCloudWatch
+| where TimeGenerated > ago(Lookback)
+| where Message has "\"kind\":\"Event\"" and Message has "audit.k8s.io/"
+| extend Audit = parse_json(Message)
+| where tostring(Audit.stage) == "ResponseComplete"
+| extend Username = tostring(Audit.user.username),
+    UserGroups = tostring(Audit.user.groups),
+    Verb = tostring(Audit.verb),
+    Resource = tostring(Audit.objectRef.resource),
+    Subresource = tostring(Audit.objectRef.subresource),
+    Namespace = tostring(Audit.objectRef.namespace),
+    ObjectName = tostring(Audit.objectRef.name),
+    SourceIp = tostring(Audit.sourceIPs[0]),
+    UserAgent = tostring(Audit.userAgent),
+    ResponseCode = toint(Audit.responseStatus.code),
+    ClusterHint = coalesce(tostring(Audit.annotations["arn.amazonaws.com/cluster-name"]), extract(@"/aws/eks/([^/]+)/cluster", 1, Message), "UnknownCluster"),
+    ReqObj = Audit.requestObject
+| extend IsControllerOrNode = (
+    Username startswith "system:node:"
+    or Username startswith "system:kube-"
+    or Username in ("system:apiserver", "eks:addon-manager", "eks:node-manager", "eks:fargate-manager")
+    or UserAgent has_any ("kube-controller-manager", "kube-scheduler", "kubelet", "cluster-autoscaler", "argocd", "flux"))
+| project TimeGenerated, IngestTime=ingestion_time(), ExtractedTime, AuditId=tostring(Audit.auditID),
+    ClusterHint, Stage=tostring(Audit.stage), Verb, Username, UserGroups, IsControllerOrNode,
+    Namespace, Resource, Subresource, ObjectName, SourceIp, UserAgent, ResponseCode, ReqObj
+| take 2000

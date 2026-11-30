@@ -1,0 +1,28 @@
+// REVIEW ONLY - Reusable Workspace Function Spec: fn_AWS_ActorNormalized
+// Deploy as a saved KQL function (Alias: fn_AWS_ActorNormalized) ONLY after validating AWSCloudTrail schema via D02.
+// Below is the standalone testable KQL body (uses Lookback = 24h by default).
+let Lookback = 24h;
+AWSCloudTrail
+| where TimeGenerated > ago(Lookback)
+| extend AddData = parse_json(AdditionalEventData),
+    Resp = parse_json(ResponseElements),
+    ResList = parse_json(Resources)
+| extend ActorArn = iff(isempty(UserIdentityArn), tostring(ResList[0].ARN), UserIdentityArn),
+    ActorAccountId = coalesce(UserIdentityAccountId, RecipientAccountId),
+    ConsoleMfa = tostring(AddData.MFAUsed)
+| extend MfaAuthenticated = (SessionMfaAuthenticated == true or ConsoleMfa =~ "Yes"),
+    IsSuccess = (isempty(ErrorCode) and isempty(ErrorMessage) and tostring(Resp.ConsoleLogin) !~ "Failure"),
+    IsAwsServiceInternal = (UserIdentityType =~ "AWSService" or isnotempty(UserIdentityInvokedBy) or EventTypeName =~ "AwsServiceEvent")
+| extend RawActorName = case(
+    UserIdentityPrincipalid == "Anonymous", "Anonymous",
+    isnotempty(UserIdentityUserName), UserIdentityUserName,
+    isnotempty(SessionIssuerUserName), SessionIssuerUserName,
+    tostring(split(ActorArn, "/")[-1]))
+| extend AccountName = iff(RawActorName contains "@", tostring(split(RawActorName, "@")[0]), RawActorName),
+    AccountUPNSuffix = iff(RawActorName contains "@", tostring(split(RawActorName, "@")[1]), "")
+| project TimeGenerated, IngestTime=ingestion_time(), AwsEventId, EventSource, EventName, EventTypeName,
+    ManagementEvent, ReadOnly, AWSRegion, RecipientAccountId, ActorAccountId, UserIdentityType,
+    ActorArn, UserIdentityPrincipalid, UserIdentityAccessKeyId, SessionIssuerArn, SessionIssuerUserName,
+    AccountName, AccountUPNSuffix, SourceIpAddress, UserAgent, MfaAuthenticated, IsSuccess,
+    IsAwsServiceInternal, ErrorCode, ErrorMessage, RequestParameters, ResponseElements, AdditionalEventData
+| take 1000

@@ -1,0 +1,25 @@
+// REVIEW ONLY - Reusable Workspace Function Spec: fn_AWS_SensitiveTargetEval
+// Purpose: Classifies IAM policy/role/trust/PassRole targets and matches against AWS_SensitiveRolesAndPolicies watchlist.
+let Lookback = 24h;
+let SensitiveCatalog = _GetWatchlist('AWS_SensitiveRolesAndPolicies')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project CatalogAccountId=tostring(column_ifexists("AWSAccountId", "")), ResourceArnPattern=tolower(tostring(column_ifexists("ResourceArnPattern", ""))),
+    Criticality=tostring(column_ifexists("Criticality", "")), AdminEquivalent=tolower(tostring(column_ifexists("AdminEquivalent", "")));
+AWSCloudTrail
+| where TimeGenerated > ago(Lookback)
+| where EventSource in ("iam.amazonaws.com", "sts.amazonaws.com", "ec2.amazonaws.com", "lambda.amazonaws.com", "ecs.amazonaws.com", "cloudformation.amazonaws.com")
+| extend Req = parse_json(RequestParameters)
+| extend TargetRoleOrUser = coalesce(tostring(Req.roleName), tostring(Req.userName), tostring(Req.groupName), tostring(Req.roleArn), tostring(Req.iamInstanceProfile.arn), tostring(Req.role), ""),
+    PolicyArn = tostring(Req.policyArn),
+    PolicyDoc = coalesce(tostring(Req.policyDocument), tostring(Req.assumeRolePolicyDocument), ""),
+    SetAsDefault = tobool(Req.setAsDefault)
+| extend HasAdminWildcardDoc = PolicyDoc matches regex @"(?i)""Effect""\s*:\s*""Allow""[\s\S]{0,400}""Action""\s*:\s*(\""\*\""|\[\s*\""\*\""\s*\])",
+    HasExternalTrustPrincipal = (EventName == "UpdateAssumeRolePolicy" and PolicyDoc matches regex @"arn:aws[a-z-]*:iam::[0-9]{12}:root|""AWS""\s*:\s*""\*"""),
+    IsAdminManagedPolicy = PolicyArn matches regex @"(?i):(policy|aws:policy)/(AdministratorAccess|PowerUserAccess|IAMFullAccess)$"
+| extend SensitiveKey = tolower(coalesce(iff(isnotempty(PolicyArn), PolicyArn, ""), TargetRoleOrUser))
+| join kind=leftouter SensitiveCatalog on $left.RecipientAccountId == $right.CatalogAccountId and $left.SensitiveKey == $right.ResourceArnPattern
+| extend IsSensitiveTarget = (HasAdminWildcardDoc or HasExternalTrustPrincipal or IsAdminManagedPolicy or AdminEquivalent == "true" or Criticality in~ ("Critical", "High"))
+| project TimeGenerated, AwsEventId, RecipientAccountId, AWSRegion, EventSource, EventName, UserIdentityArn,
+    SourceIpAddress, TargetRoleOrUser, PolicyArn, SetAsDefault, HasAdminWildcardDoc, HasExternalTrustPrincipal,
+    IsAdminManagedPolicy, IsSensitiveTarget, Criticality=coalesce(Criticality, iff(IsSensitiveTarget, "High", "Standard"))
+| take 1000

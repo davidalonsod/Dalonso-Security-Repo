@@ -1,0 +1,21 @@
+// REVIEW ONLY - Reusable Workspace Function Spec: fn_AWS_CloudFrontNormalized
+// Purpose: Resilient CloudFront access-log normalizer using column_ifexists() so custom S3/CCF DCR tables
+// (AWSCloudFront_AccessLog_CL) do not fail compilation when field casing or optional columns vary.
+// Validate actual schema first using discovery/D08-cloudfront-and-netfw-discovery.kql.
+let Lookback = 24h;
+AWSCloudFront_AccessLog_CL
+| where TimeGenerated > ago(Lookback)
+| extend ClientIp = tostring(column_ifexists("c_ip_s", column_ifexists("ClientIp", ""))),
+    DistributionDomain = tostring(column_ifexists("cs_host_s", column_ifexists("x_host_header_s", column_ifexists("HostHeader", "")))),
+    UriStem = tostring(column_ifexists("cs_uri_stem_s", column_ifexists("UriStem", ""))),
+    UriQuery = tostring(column_ifexists("cs_uri_query_s", column_ifexists("UriQuery", ""))),
+    StatusCode = toint(column_ifexists("sc_status_d", column_ifexists("sc_status_s", column_ifexists("StatusCode", 0)))),
+    UserAgent = tostring(column_ifexists("cs_user_agent_s", column_ifexists("UserAgent", ""))),
+    CookieHeader = tostring(column_ifexists("cs_cookie_s", "")),
+    EdgeResultType = tostring(column_ifexists("x_edge_result_type_s", column_ifexists("EdgeResultType", ""))),
+    EdgeLocation = tostring(column_ifexists("x_edge_location_s", column_ifexists("EdgeLocation", ""))),
+    BytesSent = tolong(column_ifexists("sc_bytes_d", column_ifexists("BytesSent", 0)))
+| extend HasSignedArtifact = (UriQuery has_any ("Policy=", "Signature=", "Key-Pair-Id=") or CookieHeader has_any ("CloudFront-Policy", "CloudFront-Signature", "CloudFront-Key-Pair-Id"))
+| project TimeGenerated, IngestTime=ingestion_time(), ClientIp, DistributionDomain, UriStem, UriQuery,
+    StatusCode, UserAgent, HasSignedArtifact, EdgeResultType, EdgeLocation, BytesSent
+| take 2000
