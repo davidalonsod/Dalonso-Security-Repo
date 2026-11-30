@@ -1,0 +1,27 @@
+// REVIEW ONLY - Hunting Query H09: AWSCloudTrail Rare Mutating API Calls & AccessDenied Spikes
+// Complements Identity & Control Plane workbook tab without overlapping native IAM enumeration templates.
+let Lookback = 14d;
+let RecentWindow = 24h;
+let HistoricalApis = AWSCloudTrail
+| where TimeGenerated between (ago(Lookback) .. ago(RecentWindow))
+| where ReadOnly == false
+| distinct RecipientAccountId, EventSource, EventName;
+let RareMutations = AWSCloudTrail
+| where TimeGenerated > ago(RecentWindow) and ReadOnly == false
+| join kind=leftanti HistoricalApis on RecipientAccountId, EventSource, EventName
+| summarize FirstSeen=min(TimeGenerated), Calls=count(), Principals=make_set(UserIdentityArn, 10),
+    SourceIps=make_set(SourceIpAddress, 10), Errors=make_set(ErrorCode, 5)
+    by RecipientAccountId, AWSRegion, EventSource, EventName
+| extend HuntSignal = "FirstSeenMutatingApiIn14d";
+let ErrorSpikes = AWSCloudTrail
+| where TimeGenerated > ago(RecentWindow)
+| where ErrorCode in ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "Client.UnauthorizedOperation")
+| summarize FirstSeen=min(TimeGenerated), Calls=count(), DistinctApis=dcount(EventName),
+    Principals=make_set(UserIdentityArn, 5), SourceIps=make_set(SourceIpAddress, 10),
+    Errors=make_set(ErrorCode, 5)
+    by RecipientAccountId, AWSRegion, EventSource=UserIdentityArn, EventName="MultiServiceAccessDeniedBurst"
+| where Calls >= 25 and DistinctApis >= 8
+| extend HuntSignal = strcat("AccessDeniedReconBurst(DistinctApis=", DistinctApis, ")");
+union RareMutations, ErrorSpikes
+| order by Calls desc
+| take 1000

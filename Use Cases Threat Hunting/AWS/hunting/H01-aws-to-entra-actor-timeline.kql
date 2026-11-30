@@ -1,0 +1,58 @@
+// REVIEW ONLY. Exact AWS access-key pivot; verified mappings only for Entra rows.
+// Set the incident window in UTC. Required tables must exist; no fuzzy unions.
+let Start = ago(1d);
+let End = now();
+let SeedAWSAccountId = "REPLACE_WITH_12_DIGIT_ACCOUNT";
+let SeedAccessKeyId = "REPLACE_WITH_ACCESS_KEY_ID";
+let InputsValid = assert(SeedAWSAccountId matches regex @"^[0-9]{12}$"
+    and isnotempty(SeedAccessKeyId) and SeedAccessKeyId != "REPLACE_WITH_ACCESS_KEY_ID",
+    "Set the AWS identity account and incident access key ID.");
+let IdentityMap = _GetWatchlist('AWS_EntraIdentityMap')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true" and isnotempty(tostring(column_ifexists("MappingEvidence", "")))
+| project AwsAccessKeyId=tostring(column_ifexists("AwsAccessKeyId", "")), AwsPrincipalArn=tostring(column_ifexists("AwsPrincipalArn", "")),
+    AWSAccountId=tostring(column_ifexists("AWSAccountId", "")), EntraTenantId=tolower(tostring(column_ifexists("EntraTenantId", ""))),
+    EntraObjectId=tolower(tostring(column_ifexists("EntraObjectId", ""))), IdentityType=tostring(column_ifexists("IdentityType", "")),
+    ValidFrom=todatetime(column_ifexists("ValidFromUtc", "")), ValidTo=todatetime(column_ifexists("ValidToUtc", ""))
+| summarize MappingRows=count(), take_any(*) by AwsAccessKeyId, AwsPrincipalArn, AWSAccountId
+| where MappingRows == 1 and isnotempty(EntraTenantId) and isnotempty(EntraObjectId);
+let AwsEvents = materialize(AWSCloudTrail
+| where InputsValid and TimeGenerated between (Start .. End)
+| where UserIdentityAccountId == SeedAWSAccountId and UserIdentityAccessKeyId == SeedAccessKeyId
+| project Time=TimeGenerated, RecordId=AwsEventId, Operation=EventName,
+    Result=iff(isempty(ErrorCode), "No top-level API error recorded", ErrorCode), IPAddress=SourceIpAddress,
+    AwsAccessKeyId=UserIdentityAccessKeyId, AwsPrincipalArn=UserIdentityArn, AWSAccountId=UserIdentityAccountId);
+let Subjects = AwsEvents
+| join kind=inner IdentityMap on AwsAccessKeyId, AwsPrincipalArn, AWSAccountId
+| where Time between (ValidFrom .. ValidTo)
+| distinct EntraTenantId, EntraObjectId, IdentityType;
+union
+    (AwsEvents | project Time, Source="AWSCloudTrail", RecordId, Operation, Result,
+        IPAddress, EntraTenantId="", EntraObjectId="", IdentityType="",
+        CorrelationBasis="Exact incident access key; AWS rows remain even if identity is unmapped"),
+    (union SigninLogs, AADNonInteractiveUserSignInLogs
+    | where TimeGenerated between (Start .. End)
+    | project Time=TimeGenerated, RecordId=Id, Operation=AppDisplayName, Result=ResultType, IPAddress,
+        EntraTenantId=tolower(AADTenantId), EntraObjectId=tolower(UserId), IdentityType="User"
+    | join kind=inner Subjects on EntraTenantId, EntraObjectId, IdentityType
+    | project Time, Source="Entra user sign-ins", RecordId, Operation, Result, IPAddress,
+        EntraTenantId, EntraObjectId, IdentityType, CorrelationBasis="Verified session-to-user mapping"),
+    (AADServicePrincipalSignInLogs
+    | where TimeGenerated between (Start .. End)
+    | project Time=TimeGenerated, RecordId=Id, Operation=ServicePrincipalName, Result=ResultType, IPAddress,
+        EntraTenantId=tolower(AADTenantId), EntraObjectId=tolower(ServicePrincipalId), IdentityType="ServicePrincipal"
+    | join kind=inner Subjects on EntraTenantId, EntraObjectId, IdentityType
+    | project Time, Source="Entra workload sign-ins", RecordId, Operation, Result, IPAddress,
+        EntraTenantId, EntraObjectId, IdentityType, CorrelationBasis="Verified session-to-workload mapping"),
+    (AuditLogs
+    | where TimeGenerated between (Start .. End)
+    | extend Actor=todynamic(InitiatedBy)
+    | project Time=TimeGenerated, RecordId=Id, Operation=OperationName, Result,
+        IPAddress=coalesce(tostring(Actor.user.ipAddress), tostring(Actor.app.ipAddress)),
+        EntraTenantId=tolower(AADTenantId),
+        EntraObjectId=tolower(coalesce(tostring(Actor.user.id), tostring(Actor.app.servicePrincipalId))),
+        IdentityType=iff(isnotempty(tostring(Actor.user.id)), "User", "ServicePrincipal")
+    | join kind=inner Subjects on EntraTenantId, EntraObjectId, IdentityType
+    | project Time, Source="Entra audit actor", RecordId, Operation, Result, IPAddress,
+        EntraTenantId, EntraObjectId, IdentityType, CorrelationBasis="Verified same actor; not inferred from IP")
+| order by Time asc
+| take 5000

@@ -1,0 +1,30 @@
+// REVIEW ONLY - Hunting Query H14: EKS Audit Interactive Human/AssumedRole vs Controller Baseline
+// Distinguishes human/federated IAM-mapped Kubernetes users from cluster controllers across namespaces.
+AWSCloudWatch
+| where TimeGenerated > ago(24h)
+| where Message has "\"kind\":\"Event\"" and Message has "audit.k8s.io/"
+| extend Audit = parse_json(Message)
+| where tostring(Audit.stage) == "ResponseComplete"
+| extend Username = tostring(Audit.user.username),
+    Groups = tostring(Audit.user.groups),
+    Verb = tostring(Audit.verb),
+    Resource = tostring(Audit.objectRef.resource),
+    Subresource = tostring(Audit.objectRef.subresource),
+    Namespace = coalesce(tostring(Audit.objectRef.namespace), "cluster-scoped"),
+    SourceIp = tostring(Audit.sourceIPs[0]),
+    UserAgent = tostring(Audit.userAgent),
+    StatusCode = toint(Audit.responseStatus.code),
+    ClusterName = coalesce(tostring(Audit.annotations["arn.amazonaws.com/cluster-name"]), extract(@"/aws/eks/([^/]+)/cluster", 1, Message), "UnknownCluster")
+| extend ActorClass = case(
+    Username startswith "system:serviceaccount:", "KubernetesServiceAccount",
+    Username startswith "system:", "ControlPlaneOrNodeSystem",
+    Username startswith "eks:", "EksManagedService",
+    "HumanOrFederatedIamPrincipal")
+| where ActorClass in ("HumanOrFederatedIamPrincipal", "KubernetesServiceAccount")
+| where Verb !in ("get", "list", "watch") or Resource in ("secrets", "pods")
+| summarize Events=count(), DeniedCount=countif(StatusCode >= 400),
+    Actions=make_set(strcat(Verb, ":", Resource, iff(isnotempty(Subresource), strcat("/", Subresource), "")), 20),
+    SourceIps=make_set(SourceIp, 10), UserAgents=make_set(UserAgent, 5)
+    by ClusterName, ActorClass, Username, Namespace
+| order by DeniedCount desc, Events desc
+| take 1000

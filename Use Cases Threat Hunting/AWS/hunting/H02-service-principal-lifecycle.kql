@@ -1,0 +1,32 @@
+// REVIEW ONLY. Keep tenant, service-principal object ID and application object ID distinct.
+// Obtain these IDs from an approved inventory or the verified AWS identity pivot.
+let Start = ago(7d);
+let End = now();
+let EntraTenant = "REPLACE_WITH_ENTRA_TENANT_GUID";
+let ServicePrincipalObjectId = "REPLACE_WITH_SERVICE_PRINCIPAL_OBJECT_GUID";
+let ApplicationObjectId = "REPLACE_WITH_APPLICATION_OBJECT_GUID";
+let InputsValid = assert(isnotnull(toguid(EntraTenant))
+    and isnotnull(toguid(ServicePrincipalObjectId))
+    and isnotnull(toguid(ApplicationObjectId)),
+    "Set tenant, service-principal OBJECT ID and application OBJECT ID; do not use the client AppId in their place.");
+let Lifecycle = AuditLogs
+| where InputsValid and TimeGenerated between (Start .. End) and AADTenantId =~ EntraTenant
+| extend Actor=todynamic(InitiatedBy)
+| extend ActorObjectId=tolower(coalesce(tostring(Actor.user.id), tostring(Actor.app.servicePrincipalId))),
+    ActorType=iff(isnotempty(tostring(Actor.user.id)), "User", "ServicePrincipal")
+| mv-expand Target=TargetResources
+| where ActorObjectId == tolower(ServicePrincipalObjectId)
+    or tostring(Target.id) in~ (ServicePrincipalObjectId, ApplicationObjectId)
+| summarize TargetIds=make_set(tostring(Target.id), 20), TargetTypes=make_set(tostring(Target.type), 20)
+    by Time=TimeGenerated, RecordId=Id, Operation=OperationName, Result, ActorObjectId, ActorType
+| project Time, Source="AuditLogs: actor or lifecycle target", RecordId, Operation, Result, ActorObjectId,
+    Details=strcat("ActorType=", ActorType, "; TargetIds=", tostring(TargetIds), "; TargetTypes=", tostring(TargetTypes));
+union Lifecycle,
+    (AADServicePrincipalSignInLogs
+    | where InputsValid and TimeGenerated between (Start .. End) and AADTenantId =~ EntraTenant
+    | where ServicePrincipalId =~ ServicePrincipalObjectId
+    | project Time=TimeGenerated, Source="AADServicePrincipalSignInLogs", RecordId=Id,
+        Operation=ServicePrincipalName, Result=ResultType, ActorObjectId=ServicePrincipalId,
+        Details=strcat("ClientAppId=", AppId, "; IP=", IPAddress, "; ResourceSP=", ResourceServicePrincipalId))
+| order by Time asc
+| take 5000

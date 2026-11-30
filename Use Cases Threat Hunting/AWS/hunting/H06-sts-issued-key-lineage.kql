@@ -1,0 +1,50 @@
+// REVIEW ONLY. Follow up to TWO AssumeRole hops using issued access-key IDs, not session-name guesses.
+// Select only credentials.accessKeyId and assumedRoleUser.arn; never output tokens or secret keys.
+let Start = ago(1d);
+let End = now();
+let SeedAWSAccountId = "REPLACE_WITH_12_DIGIT_ACCOUNT";
+let SeedAccessKeyId = "REPLACE_WITH_ACCESS_KEY_ID";
+let InputsValid = assert(SeedAWSAccountId matches regex @"^[0-9]{12}$"
+    and isnotempty(SeedAccessKeyId) and SeedAccessKeyId != "REPLACE_WITH_ACCESS_KEY_ID",
+    "Set the initial AWS identity account and access key ID.");
+let RoleIssues = materialize(AWSCloudTrail
+| where InputsValid and TimeGenerated between (Start .. End)
+| where EventSource == "sts.amazonaws.com" and EventName == "AssumeRole"
+| where isempty(ErrorCode) and isempty(ErrorMessage) and isnotempty(AwsEventId)
+| extend Response=parse_json(ResponseElements)
+| project IssueTime=TimeGenerated, IssueEventId=AwsEventId,
+    ParentKeyId=UserIdentityAccessKeyId, ParentAccountId=UserIdentityAccountId,
+    IssuedKeyId=tostring(Response.credentials.accessKeyId),
+    IssuedPrincipalArn=tostring(Response.assumedRoleUser.arn)
+| where isnotempty(ParentKeyId) and isnotempty(IssuedKeyId) and isnotempty(IssuedPrincipalArn)
+| extend IssuedAccountId=extract(@"^arn:[^:]+:sts::([0-9]{12}):", 1, IssuedPrincipalArn));
+let FirstHop = RoleIssues
+| where ParentAccountId == SeedAWSAccountId and ParentKeyId == SeedAccessKeyId
+| project Depth=1, IssueTime, IssueEventId, ParentKeyId, IssuedKeyId, IssuedPrincipalArn, IssuedAccountId;
+let SecondHop = FirstHop
+| project PreviousIssueTime=IssueTime, ParentKeyId=IssuedKeyId, ParentAccountId=IssuedAccountId,
+    PreviousPrincipalArn=IssuedPrincipalArn
+| join kind=inner (
+    RoleIssues
+    | project IssueTime, IssueEventId, ParentKeyId, ParentAccountId, IssuedKeyId, IssuedPrincipalArn, IssuedAccountId
+) on ParentKeyId, ParentAccountId
+| where IssueTime >= PreviousIssueTime
+| project Depth=2, IssueTime, IssueEventId, ParentKeyId, IssuedKeyId, IssuedPrincipalArn, IssuedAccountId;
+let Lineage = union FirstHop, SecondHop;
+Lineage
+| join kind=inner (
+    AWSCloudTrail
+    | where TimeGenerated between (Start .. End) and isnotempty(AwsEventId)
+    | project ActivityTime=TimeGenerated, ActivityEventId=AwsEventId, EventName, EventSource,
+        IssuedKeyId=UserIdentityAccessKeyId, IssuedPrincipalArn=UserIdentityArn,
+        IssuedAccountId=UserIdentityAccountId, SourceIpAddress, ErrorCode
+) on IssuedKeyId, IssuedPrincipalArn, IssuedAccountId
+| where ActivityTime >= IssueTime
+| summarize FirstUse=min(ActivityTime), LastUse=max(ActivityTime),
+    Operations=make_set(strcat(EventSource, "/", EventName), 50), Sources=make_set(SourceIpAddress, 20),
+    DeniedEvents=countif(isnotempty(ErrorCode))
+    by Depth, IssueTime, IssueEventId, ParentKeyId, IssuedKeyId, IssuedPrincipalArn, IssuedAccountId
+| extend CorrelationBasis="CloudTrail-issued key + observed full session ARN + identity account",
+    NextStep="Pivot each IssuedKeyId/IssuedAccountId through H01 and H03; do not assume a role keeps the original Entra actor"
+| order by IssueTime asc
+| take 2000

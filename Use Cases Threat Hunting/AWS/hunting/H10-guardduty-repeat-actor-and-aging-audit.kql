@@ -1,0 +1,24 @@
+// REVIEW ONLY - Hunting Query H10: GuardDuty Repeat-Actor Clustering & Unarchived Finding Aging
+// Deduplicates by Finding ID (Id) so repeated GuardDuty exports do not inflate counts.
+AWSGuardDuty
+| where TimeGenerated > ago(14d)
+| summarize arg_max(TimeGenerated, *) by Id
+| where tobool(ServiceDetails.archived) != true
+| extend PrincipalName = coalesce(tostring(ResourceDetails.accessKeyDetails.userName), tostring(ResourceDetails.instanceDetails.instanceId), "UnattributedResource"),
+    RemoteIp = coalesce(
+        tostring(ServiceDetails.action.awsApiCallAction.remoteIpDetails.ipAddressV4),
+        tostring(ServiceDetails.action.networkConnectionAction.remoteIpDetails.ipAddressV4), ""),
+    AgeHours = round(datetime_diff('minute', now(), TimeCreated) / 60.0, 1),
+    IsRecurring = (TimeGenerated > TimeCreated)
+| summarize
+    DistinctFindings = count(),
+    MaxSeverity = max(Severity),
+    RecurringFindings = countif(IsRecurring),
+    OldestOpenHours = max(AgeHours),
+    FindingTypes = make_set(ActivityType, 20),
+    RemoteIps = make_set(RemoteIp, 15),
+    SampleFindingIds = make_set(Id, 10)
+    by AccountId, Region, PrincipalName
+| where MaxSeverity >= 4 or DistinctFindings >= 3
+| order by MaxSeverity desc, DistinctFindings desc
+| take 1000

@@ -1,0 +1,20 @@
+// REVIEW ONLY - Hunting Query H13: VPC Flow First-Seen External Destination Ports & Asymmetric Egress Ratio
+// Identifies workloads sending high outbound-to-inbound byte ratios to uncommon external ports.
+let HistoricalPorts = AWSVPCFlow
+| where TimeGenerated between (ago(7d) .. ago(1d)) and Action == "ACCEPT"
+| where ipv4_is_private(DstAddr) == false and isempty(PktDstAwsService)
+| distinct VpcId, DstPort;
+AWSVPCFlow
+| where TimeGenerated > ago(24h) and LogStatus == "OK" and Action == "ACCEPT"
+| extend OrigSrc = iff(isnotempty(PktSrcAddr), PktSrcAddr, SrcAddr),
+    OrigDst = iff(isnotempty(PktDstAddr), PktDstAddr, DstAddr)
+| where ipv4_is_private(OrigSrc) and isnotnull(parse_ipv4(OrigDst)) and ipv4_is_private(OrigDst) == false
+| where isempty(PktDstAwsService) and DstPort < 32768
+| summarize TotalBytes=sum(Bytes), TotalPackets=sum(Packets), Flows=count(),
+    FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated)
+    by AccountId, Region, VpcId, SubnetId, InterfaceId, InstanceId, OrigSrc, OrigDst, DstPort, Protocol
+| join kind=leftouter (HistoricalPorts | extend SeenBefore=true) on VpcId, DstPort
+| where coalesce(SeenBefore, false) == false or TotalBytes >= 52428800
+| extend PortNovelty = iff(coalesce(SeenBefore, false), "KnownPortHighVolume", "NewExternalPortIn7d")
+| order by TotalBytes desc
+| take 1000

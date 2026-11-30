@@ -1,0 +1,22 @@
+// REVIEW ONLY - Hunting Query H12: AWS WAF Rule Efficacy, Non-Terminating Count-Mode Signals & Allowed Outliers
+// Helps SOC/AppSec separate rules stuck in COUNT mode (NonTerminatingMatchingRules) from effective BLOCK rules.
+AWSWAF
+| where TimeGenerated > ago(24h)
+| mv-apply Hdr = Headers on (
+    summarize HostHeader = take_anyif(tostring(Hdr.value), tolower(tostring(Hdr.name)) == "host"),
+              UserAgent = take_anyif(tostring(Hdr.value), tolower(tostring(Hdr.name)) == "user-agent")
+)
+| extend CountModeRuleCount = array_length(NonTerminatingMatchingRules),
+    CleanUri = tostring(split(Uri, "?")[0])
+| where CountModeRuleCount > 0 or Action != "ALLOW" or ResponseCodeSent >= 500
+| summarize
+    TotalRequests = count(),
+    AllowedWithCountModeMatch = countif(Action == "ALLOW" and CountModeRuleCount > 0),
+    BlockedRequests = countif(Action == "BLOCK"),
+    Server5xxResponses = countif(ResponseCodeSent >= 500),
+    DistinctClientIps = dcount(ClientIp),
+    TopCountModeRules = make_set(NonTerminatingMatchingRules, 10),
+    SampleUserAgents = make_set(UserAgent, 5)
+    by WebAclId, HttpSourceName, HostHeader=coalesce(HostHeader, "UnknownHost"), CleanUri, TerminatingRuleId
+| order by AllowedWithCountModeMatch desc, BlockedRequests desc
+| take 1000

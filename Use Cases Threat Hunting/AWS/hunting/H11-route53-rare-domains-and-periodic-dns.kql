@@ -1,0 +1,26 @@
+// REVIEW ONLY - Hunting Query H11: Route 53 Rare Parent Domains & Inter-Arrival Periodic DNS Beaconing
+// Separates first-seen parent domains from low-jitter periodic DNS callback intervals per workload IP.
+let BaselineStart = ago(7d);
+let RecentStart = ago(6h);
+let KnownParentDomains = AWSRoute53Resolver
+| where TimeGenerated between (BaselineStart .. RecentStart)
+| extend Labels = split(trim_end(@"\.", tolower(QueryName)), ".")
+| where array_length(Labels) >= 2
+| extend ParentDomain = strcat(tostring(Labels[-2]), ".", tostring(Labels[-1]))
+| distinct VpcId, ParentDomain;
+AWSRoute53Resolver
+| where TimeGenerated > RecentStart
+| extend CleanQname = trim_end(@"\.", tolower(QueryName))
+| extend Labels = split(CleanQname, ".")
+| where array_length(Labels) >= 2
+| extend ParentDomain = strcat(tostring(Labels[-2]), ".", tostring(Labels[-1])),
+    InstanceId = tostring(SrcIds.instance)
+| where not(ParentDomain endswith "amazonaws.com")
+| join kind=leftanti KnownParentDomains on VpcId, ParentDomain
+| summarize FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated), Queries=count(),
+    DistinctSubdomains=dcount(CleanQname), Active5mBins=dcount(bin(TimeGenerated, 5m)),
+    NxDomains=countif(Rcode =~ "NXDOMAIN"), QueryTypes=make_set(QueryType, 10)
+    by AccountId, Region, VpcId, SrcAddr, InstanceId, ParentDomain
+| where Queries >= 15 or Active5mBins >= 6
+| order by Active5mBins desc, DistinctSubdomains desc
+| take 1000

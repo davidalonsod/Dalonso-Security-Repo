@@ -1,0 +1,28 @@
+// REVIEW ONLY. LOW-CONFIDENCE infrastructure pivot. Never call these the same actor.
+// AWS SourceIpAddress is a client address; MDE RemoteIP is a destination, not endpoint public egress.
+let Start = ago(1d);
+let End = now();
+let SeedAWSAccountId = "REPLACE_WITH_12_DIGIT_ACCOUNT";
+let SeedAccessKeyId = "REPLACE_WITH_ACCESS_KEY_ID";
+let InputsValid = assert(SeedAWSAccountId matches regex @"^[0-9]{12}$"
+    and isnotempty(SeedAccessKeyId) and SeedAccessKeyId != "REPLACE_WITH_ACCESS_KEY_ID",
+    "Set the incident identity account and access key ID.");
+let Sources = AWSCloudTrail
+| where InputsValid and TimeGenerated between (Start .. End)
+| where UserIdentityAccountId == SeedAWSAccountId and UserIdentityAccessKeyId == SeedAccessKeyId
+| where isnotempty(SourceIpAddress) and SourceIpAddress !in ("127.0.0.1", "::1", "0.0.0.0")
+| project IPAddress=SourceIpAddress
+| distinct IPAddress;
+union
+    (union SigninLogs, AADNonInteractiveUserSignInLogs
+    | where TimeGenerated between (Start .. End) and IPAddress in (Sources)
+    | project Time=TimeGenerated, Source="Entra user sign-in", RecordId=Id, IPAddress,
+        EntraTenantId=AADTenantId, ObjectId=UserId, ClientAppId=AppId, Result=ResultType),
+    (AADServicePrincipalSignInLogs
+    | where TimeGenerated between (Start .. End) and IPAddress in (Sources)
+    | project Time=TimeGenerated, Source="Entra workload sign-in", RecordId=Id, IPAddress,
+        EntraTenantId=AADTenantId, ObjectId=ServicePrincipalId, ClientAppId=AppId, Result=ResultType)
+| extend Confidence="LOW: shared IP only; NAT, VPN, proxy and unrelated identities possible",
+    NextStep="Validate object IDs and federation/workload mapping before attributing"
+| order by Time asc
+| take 5000
