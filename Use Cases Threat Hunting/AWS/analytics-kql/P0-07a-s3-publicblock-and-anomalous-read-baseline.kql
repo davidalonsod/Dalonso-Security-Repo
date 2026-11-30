@@ -1,0 +1,49 @@
+// Standalone KQL for Analytic Rule: AWS SecOps P0-07a - S3 PublicAccessBlock Weakening and Sensitive Bucket Burst Read (Single-Source)
+// Rule File: analytics/P0-07a-s3-publicblock-and-anomalous-read-baseline.yaml | Rule ID: REPLACE_WITH_RULE_GUID | Severity: High
+// Schedule: 15m / Lookback: 1h | REVIEW ONLY - Do not deploy/schedule without approval.
+// REVIEW ONLY. Verify S3 data events (ManagementEvent == false) via discovery/D02 first.
+// High-volume alternative: point BurstReads at AWS_S3DataAccess_5m_CL (summary-rules/S01).
+let SensitiveBuckets = _GetWatchlist('AWS_SensitiveBuckets')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project SbAccountId=tostring(column_ifexists("AWSAccountId", "")), BucketNameLower=tolower(tostring(column_ifexists("BucketName", ""))),
+    DataClassification=tostring(column_ifexists("DataClassification", "")), ExpectedReaders=tostring(column_ifexists("ExpectedReaderArnsJson", "")),
+    MaxObjectsPer15m=toint(column_ifexists("MaxObjectsPer15m", "")), AllowedRegions=tostring(column_ifexists("AllowedRegionsJson", ""));
+let ExposureWeakening = AWSCloudTrail
+| where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+| where EventSource == "s3.amazonaws.com" and isempty(ErrorCode) and isempty(ErrorMessage)
+| where EventName in ("DeletePublicAccessBlock", "PutBucketPublicAccessBlock", "PutBucketPolicy")
+| extend Req = parse_json(RequestParameters), ReqText = tostring(RequestParameters)
+| extend BucketName = tostring(Req.bucketName),
+    AWSAccountId = coalesce(RecipientAccountId, UserIdentityAccountId)
+| extend IsBlockDisabled = (EventName == "DeletePublicAccessBlock"
+    or (EventName == "PutBucketPublicAccessBlock" and ReqText matches regex @"(?i)(BlockPublicAcls|IgnorePublicAcls|BlockPublicPolicy|RestrictPublicBuckets)""\s*:\s*false")),
+    ExternalAccountArn = extract(@"arn:aws[a-z-]*:iam::([0-9]{12}):", 1, tostring(Req.bucketPolicy))
+| extend IsExternalAccountPolicy = (EventName == "PutBucketPolicy" and isnotempty(ExternalAccountArn) and ExternalAccountArn != AWSAccountId)
+| where IsBlockDisabled or IsExternalAccountPolicy
+| project TimeGenerated, AwsEventId, AWSAccountId, AWSRegion, BucketName, UserIdentityArn,
+    SourceIpAddress, UserAgent, DetectionTrigger=iff(IsBlockDisabled, "PublicAccessBlockWeakened", strcat("CrossAccountPolicyTo:", ExternalAccountArn)),
+    DistinctObjects=0, DataClassification="ControlPlaneExposure";
+let BurstReads = AWSCloudTrail
+| where TimeGenerated > ago(30m) and ingestion_time() > ago(15m)
+| where EventSource == "s3.amazonaws.com" and EventName in ("GetObject", "CopyObject")
+| where isempty(ErrorCode) and isempty(ErrorMessage)
+| where UserIdentityAccountId !~ "ANONYMOUS_PRINCIPAL" and UserIdentityPrincipalid != "Anonymous"
+| extend Req = parse_json(RequestParameters)
+| extend BucketName = tostring(Req.bucketName), ObjectKey = tostring(Req.key),
+    AWSAccountId = coalesce(RecipientAccountId, UserIdentityAccountId)
+| extend BucketNameLower = tolower(BucketName)
+| join kind=inner SensitiveBuckets on $left.AWSAccountId == $right.SbAccountId and BucketNameLower
+| where not(ExpectedReaders has UserIdentityArn)
+| summarize TimeGenerated=min(TimeGenerated), AwsEventId=take_any(AwsEventId),
+    DistinctObjects=dcount(ObjectKey), SamplePrefixes=make_set(tostring(split(ObjectKey, "/")[0]), 10)
+    by bin(TimeGenerated, 15m), AWSAccountId, AWSRegion, BucketName, UserIdentityArn,
+       SourceIpAddress, UserAgent, DataClassification, MaxObjectsPer15m, AllowedRegions
+| where DistinctObjects >= coalesce(MaxObjectsPer15m, 100) or (isnotempty(AllowedRegions) and not(AllowedRegions has AWSRegion))
+| project TimeGenerated, AwsEventId, AWSAccountId, AWSRegion, BucketName, UserIdentityArn,
+    SourceIpAddress, UserAgent, DetectionTrigger=strcat("AuthenticatedSensitiveBucketBurst(Prefixes=", tostring(SamplePrefixes), ")"),
+    DistinctObjects, DataClassification;
+union ExposureWeakening, BurstReads
+| extend AccountName = tostring(split(UserIdentityArn, "/")[-1]),
+    DistinctObjectsStr = tostring(DistinctObjects)
+| project TimeGenerated, AwsEventId, AWSAccountId, AWSRegion, BucketName, AccountName,
+    UserIdentityArn, SourceIpAddress, UserAgent, DetectionTrigger, DistinctObjectsStr, DataClassification

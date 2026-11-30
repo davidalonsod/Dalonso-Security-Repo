@@ -1,0 +1,47 @@
+// Standalone KQL for Analytic Rule: AWS SecOps P1-04b - EKS Audit Risk Correlated with GuardDuty Container Findings or CloudTrail EKS Role Changes
+// Rule File: analytics/P1-04b-eks-audit-guardduty-cloudtrail-correlated.yaml | Rule ID: REPLACE_WITH_RULE_GUID | Severity: High
+// Schedule: 15m / Lookback: 2h | REVIEW ONLY - Do not deploy/schedule without approval.
+// REVIEW ONLY. Validate EKS audit destination first via discovery/D07-eks-audit-discovery.kql.
+let EksRisk = AWSCloudWatch
+| where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+| where Message has "\"kind\":\"Event\"" and Message has "audit.k8s.io/"
+| extend Audit = parse_json(Message)
+| where tostring(Audit.stage) == "ResponseComplete" and toint(Audit.responseStatus.code) < 300
+| extend Username = tostring(Audit.user.username),
+    Verb = tostring(Audit.verb),
+    Resource = tostring(Audit.objectRef.resource),
+    Subresource = tostring(Audit.objectRef.subresource),
+    ClusterName = coalesce(tostring(Audit.annotations["arn.amazonaws.com/cluster-name"]), extract(@"/aws/eks/([^/]+)/cluster", 1, Message), ""),
+    SourceIp = tostring(Audit.sourceIPs[0]),
+    ReqText = tostring(Audit.requestObject)
+| where isnotempty(ClusterName)
+| where (Resource == "pods" and Subresource in ("exec", "attach", "portforward"))
+    or (Resource in ("clusterrolebindings", "rolebindings") and Verb in ("create", "update", "patch"))
+    or (Resource == "pods" and ReqText has "\"privileged\":true")
+| summarize FirstAuditUtc=min(TimeGenerated), K8sActions=make_set(strcat(Verb, ":", Resource, "/", Subresource), 10)
+    by ClusterName, Username, SourceIp;
+let GdEks = AWSGuardDuty
+| where TimeGenerated > ago(2h)
+| summarize arg_max(TimeGenerated, *) by Id
+| where tobool(ServiceDetails.archived) != true
+| extend ClusterName = tostring(ResourceDetails.eksClusterDetails.name)
+| where isnotempty(ClusterName)
+| summarize GdFindings=make_set(ActivityType, 10), MaxGdSeverity=max(Severity), AWSAccountId=take_any(AccountId)
+    by ClusterName;
+let EksControlPlane = AWSCloudTrail
+| where TimeGenerated > ago(2h) and EventSource == "eks.amazonaws.com" and isempty(ErrorCode)
+| where EventName in ("CreateAccessEntry", "AssociateAccessPolicy", "UpdateClusterConfig", "CreateAddon")
+| extend ClusterName = tostring(parse_json(RequestParameters).name)
+| where isnotempty(ClusterName)
+| summarize EksApiChanges=make_set(EventName, 10), CtAccountId=take_any(RecipientAccountId)
+    by ClusterName;
+EksRisk
+| join kind=leftouter GdEks on ClusterName
+| join kind=leftouter EksControlPlane on ClusterName
+| where array_length(GdFindings) > 0 or array_length(EksApiChanges) > 0
+| extend EffectiveAccountId = coalesce(AWSAccountId, CtAccountId, "UnknownAccount"),
+    K8sActionSummary = tostring(K8sActions),
+    GdSummary = tostring(coalesce(GdFindings, dynamic([]))),
+    EksApiSummary = tostring(coalesce(EksApiChanges, dynamic([])))
+| project TimeGenerated=FirstAuditUtc, AWSAccountId=EffectiveAccountId, ClusterName,
+    AccountName=Username, SourceIpAddress=SourceIp, K8sActionSummary, GdSummary, EksApiSummary

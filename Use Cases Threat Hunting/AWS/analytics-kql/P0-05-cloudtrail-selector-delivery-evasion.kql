@@ -1,0 +1,42 @@
+// Standalone KQL for Analytic Rule: AWS SecOps P0-05 - CloudTrail Selector Downgrade and Logging Delivery Tampering
+// Rule File: analytics/P0-05-cloudtrail-selector-delivery-evasion.yaml | Rule ID: REPLACE_WITH_RULE_GUID | Severity: High
+// Schedule: 15m / Lookback: 1h | REVIEW ONLY - Do not deploy/schedule without approval.
+// REVIEW ONLY. Validate AWSCloudTrail schema first via discovery/D02-awscloudtrail-schema-and-dataevents-check.kql
+let ProtectedLogging = _GetWatchlist('AWS_ProtectedLoggingAssets')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project LogAccountId=tostring(column_ifexists("AWSAccountId", "")), AssetIdentifier=tolower(tostring(column_ifexists("AssetIdentifier", ""))),
+    TrailOrPipelineName=tostring(column_ifexists("TrailOrPipelineName", ""));
+AWSCloudTrail
+| where TimeGenerated > ago(1h)
+| where isempty(ErrorCode) and isempty(ErrorMessage) and isnotempty(AwsEventId)
+| where EventSource in ("cloudtrail.amazonaws.com", "s3.amazonaws.com", "kms.amazonaws.com")
+| where EventName in (
+    "PutEventSelectors", "PutInsightSelectors", "DeleteEventDataStore", "StopImport",
+    "UpdateEventDataStore", "PutBucketPolicy", "DeleteBucketPolicy", "PutBucketLifecycleConfiguration",
+    "DisableKey", "ScheduleKeyDeletion", "PutKeyPolicy")
+| extend Req = parse_json(RequestParameters),
+    AWSAccountId = coalesce(RecipientAccountId, UserIdentityAccountId)
+| extend TargetAsset = tolower(coalesce(
+    tostring(Req.trailName), tostring(Req.eventDataStore), tostring(Req.bucketName), tostring(Req.keyId), "")),
+    ReqText = tostring(RequestParameters)
+| join kind=leftouter ProtectedLogging on $left.AWSAccountId == $right.LogAccountId and $left.TargetAsset == $right.AssetIdentifier
+| extend TamperMode = case(
+    EventName == "PutEventSelectors" and (ReqText has "\"IncludeManagementEvents\":false" or ReqText has "\"ReadWriteType\":\"WriteOnly\"" or ReqText has "\"DataResources\":[]" or ReqText has "\"AdvancedEventSelectors\":[]"),
+        "CloudTrailSelectorCoverageReduction",
+    EventName in ("DeleteEventDataStore", "StopImport"),
+        "CloudTrailLakeDataStoreHalted",
+    EventName == "UpdateEventDataStore" and ReqText has "\"TerminationProtectionEnabled\":false",
+        "CloudTrailLakeProtectionDisabled",
+    EventSource == "s3.amazonaws.com" and isnotempty(TrailOrPipelineName),
+        "ProtectedLoggingBucketTampered",
+    EventSource == "kms.amazonaws.com" and isnotempty(TrailOrPipelineName),
+        "ProtectedLoggingKmsKeyTampered",
+    "")
+| where isnotempty(TamperMode)
+| where ingestion_time() > ago(15m)
+| extend AccountName = tostring(split(UserIdentityArn, "/")[-1]),
+    DynamicSeverity = "Critical",
+    RequestParamsSummary = tostring(RequestParameters)
+| project TimeGenerated, AwsEventId, AWSAccountId, AWSRegion, AccountName, UserIdentityArn,
+    EventSource, EventName, TargetAsset, TrailOrPipelineName, TamperMode, SourceIpAddress,
+    UserAgent, RequestParamsSummary, DynamicSeverity

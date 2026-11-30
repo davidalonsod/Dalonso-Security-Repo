@@ -1,0 +1,36 @@
+// Standalone KQL for Analytic Rule: AWS SecOps P0-07b - S3 Exfiltration GuardDuty Finding Correlated with Permission Change or VPC Egress
+// Rule File: analytics/P0-07b-s3-exfil-guardduty-vpc-correlated.yaml | Rule ID: REPLACE_WITH_RULE_GUID | Severity: High
+// Schedule: 15m / Lookback: 2h | REVIEW ONLY - Do not deploy/schedule without approval.
+// REVIEW ONLY. Validate AWSGuardDuty, AWSCloudTrail, and AWSVPCFlow schemas first via D02-D04.
+let GdS3 = AWSGuardDuty
+| where TimeGenerated > ago(1h)
+| summarize arg_max(TimeGenerated, *) by Id
+| where ingestion_time() > ago(15m) and tobool(ServiceDetails.archived) != true
+| where ActivityType has_any ("Exfiltration:S3/", "Discovery:S3/", "Impact:S3/", "Policy:S3/")
+| extend BucketName = tostring(ResourceDetails.s3BucketDetails[0].name),
+    PrincipalName = tostring(ResourceDetails.accessKeyDetails.userName),
+    CallerIp = tostring(ServiceDetails.action.awsApiCallAction.remoteIpDetails.ipAddressV4)
+| where isnotempty(BucketName)
+| project FindingTime=TimeGenerated, FindingId=Id, AWSAccountId=AccountId, AWSRegion=Region,
+    Severity, ActivityType, BucketName, PrincipalName, CallerIp;
+let S3PermChanges = AWSCloudTrail
+| where TimeGenerated > ago(2h) and EventSource == "s3.amazonaws.com" and isempty(ErrorCode)
+| where EventName in ("PutBucketPolicy", "PutBucketAcl", "PutBucketPublicAccessBlock", "DeletePublicAccessBlock", "PutBucketCors", "PutBucketReplication")
+| extend BucketName = tostring(parse_json(RequestParameters).bucketName)
+| where isnotempty(BucketName)
+| summarize PermEvents=make_set(EventName, 10), PermActors=make_set(UserIdentityArn, 10)
+    by AWSAccountId=RecipientAccountId, BucketName;
+let VpcEgress = AWSVPCFlow
+| where TimeGenerated > ago(2h) and Action == "ACCEPT" and isnotempty(SrcAddr)
+| summarize EgressBytes=sum(Bytes) by AWSAccountId=AccountId, CallerIp=SrcAddr;
+GdS3
+| join kind=leftouter S3PermChanges on AWSAccountId, BucketName
+| join kind=leftouter VpcEgress on AWSAccountId, CallerIp
+| where array_length(PermEvents) > 0 or coalesce(EgressBytes, 0) >= 52428800 or Severity >= 7
+| extend PermEventsStr = tostring(coalesce(PermEvents, dynamic([]))),
+    PermActorsStr = tostring(coalesce(PermActors, dynamic([]))),
+    EgressBytesStr = tostring(coalesce(EgressBytes, 0)),
+    DynamicSeverity = iff(array_length(PermEvents) > 0 and ActivityType startswith "Exfiltration:S3/", "Critical", "High")
+| project TimeGenerated=FindingTime, FindingId, AWSAccountId, AWSRegion, BucketName,
+    ActivityType, PrincipalName, SourceIpAddress=CallerIp, PermEventsStr, PermActorsStr,
+    EgressBytesStr, DynamicSeverity

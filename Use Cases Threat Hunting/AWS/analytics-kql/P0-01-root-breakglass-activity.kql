@@ -1,0 +1,50 @@
+// Standalone KQL for Analytic Rule: AWS SecOps P0-01 - Root or Break-Glass Runtime Activity and Escalation
+// Rule File: analytics/P0-01-root-breakglass-activity.yaml | Rule ID: REPLACE_WITH_RULE_GUID | Severity: High
+// Schedule: 15m / Lookback: 1h | REVIEW ONLY - Do not deploy/schedule without approval.
+// REVIEW ONLY. Validate AWSCloudTrail schema first via discovery/D02-awscloudtrail-schema-and-dataevents-check.kql
+let ApprovedBreakGlass = _GetWatchlist('AWS_BreakGlassWindows')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project BgAccountId=tostring(column_ifexists("AWSAccountId", "")), AllowedCidr=tostring(column_ifexists("AllowedSourceCidr", "")),
+    AllowedRegion=tostring(column_ifexists("AllowedRegion", "")), ValidFrom=todatetime(column_ifexists("ValidFromUtc", "")), ValidTo=todatetime(column_ifexists("ValidToUtc", ""));
+let EscalationEvents = dynamic([
+    "CreateAccessKey", "CreateLoginProfile", "UpdateLoginProfile", "DeactivateMFADevice",
+    "DeleteVirtualMFADevice", "AttachUserPolicy", "AttachRolePolicy", "PutUserPolicy",
+    "PutRolePolicy", "UpdateAssumeRolePolicy", "AssumeRole", "StopLogging", "DeleteTrail"
+]);
+AWSCloudTrail
+| where TimeGenerated > ago(1h)
+| where UserIdentityType =~ "Root"
+| where isempty(UserIdentityInvokedBy) and EventTypeName != "AwsServiceEvent"
+| where SourceIpAddress !endswith ".amazonaws.com" and SourceIpAddress != "AWS Internal"
+| extend AddData = parse_json(AdditionalEventData), Resp = parse_json(ResponseElements)
+| extend ConsoleLoginResult = tostring(Resp.ConsoleLogin),
+    ConsoleMfa = tostring(AddData.MFAUsed)
+| where ConsoleLoginResult !~ "Failure"
+| extend MfaAuthenticated = (SessionMfaAuthenticated == true or ConsoleMfa =~ "Yes"),
+    AWSAccountId = coalesce(RecipientAccountId, UserIdentityAccountId)
+| join kind=leftouter ApprovedBreakGlass on $left.AWSAccountId == $right.BgAccountId
+| extend IsApprovedWindow = (isnotnull(ValidFrom) and TimeGenerated between (ValidFrom .. ValidTo)
+    and (isempty(AllowedRegion) or AWSRegion =~ AllowedRegion)
+    and (isempty(AllowedCidr) or ipv4_is_in_range(SourceIpAddress, AllowedCidr)))
+| where IsApprovedWindow == false
+| summarize
+    TimeGenerated = min(TimeGenerated),
+    LastSeenUtc = max(TimeGenerated),
+    LatestIngest = max(ingestion_time()),
+    EventCount = count(),
+    EventsObserved = make_set(EventName, 25),
+    HasEscalationAction = countif(EventName in (EscalationEvents)) > 0,
+    AnyUnauthenticatedMfa = countif(MfaAuthenticated == false) > 0,
+    ErrorCodes = make_set(ErrorCode, 10),
+    SampleRequestParams = tostring(take_any(RequestParameters)),
+    AwsEventId = take_any(AwsEventId)
+    by AWSAccountId, AWSRegion, SourceIpAddress, UserAgent, UserIdentityArn
+| where LatestIngest > ago(15m)
+| extend DynamicSeverity = iff(AnyUnauthenticatedMfa or HasEscalationAction, "Critical", "High"),
+    AccountName = "root",
+    EventsSummary = tostring(EventsObserved),
+    ErrorCodeSummary = tostring(ErrorCodes),
+    MfaStatus = iff(AnyUnauthenticatedMfa, "MFA_MISSING_ON_ROOT", "MFA_PRESENT")
+| project TimeGenerated, LastSeenUtc, AwsEventId, AWSAccountId, AWSRegion, AccountName,
+    UserIdentityArn, SourceIpAddress, UserAgent, MfaStatus, EventCount, EventsSummary,
+    ErrorCodeSummary, SampleRequestParams, DynamicSeverity

@@ -1,0 +1,64 @@
+// Standalone KQL for Analytic Rule: AWS SecOps P0-03 - Trust Policy Backdoor, Inline Escalation and Sensitive PassRole Abuse
+// Rule File: analytics/P0-03-iam-privesc-trust-passrole-inline.yaml | Rule ID: REPLACE_WITH_RULE_GUID | Severity: High
+// Schedule: 15m / Lookback: 1h | REVIEW ONLY - Do not deploy/schedule without approval.
+// REVIEW ONLY. Validate AWSCloudTrail schema first via discovery/D02-awscloudtrail-schema-and-dataevents-check.kql
+let ApprovedAutomation = _GetWatchlist('AWS_ApprovedAutomationPrincipals')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project AutoAccountId=tostring(column_ifexists("AWSAccountId", "")), PrincipalArnPattern=tolower(tostring(column_ifexists("PrincipalArnPattern", ""))),
+    ValidFrom=todatetime(column_ifexists("ValidFromUtc", "")), ValidTo=todatetime(column_ifexists("ValidToUtc", ""));
+let SensitiveCatalog = _GetWatchlist('AWS_SensitiveRolesAndPolicies')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project CatAccountId=tostring(column_ifexists("AWSAccountId", "")), ResourceArnPattern=tolower(tostring(column_ifexists("ResourceArnPattern", ""))),
+    Criticality=tostring(column_ifexists("Criticality", "")), AdminEquivalent=tolower(tostring(column_ifexists("AdminEquivalent", "")));
+AWSCloudTrail
+| where TimeGenerated > ago(1h)
+| where isempty(ErrorCode) and isempty(ErrorMessage) and isnotempty(AwsEventId)
+| where EventSource in ("iam.amazonaws.com", "ec2.amazonaws.com", "lambda.amazonaws.com", "ecs.amazonaws.com", "cloudformation.amazonaws.com")
+| where EventName in (
+    "UpdateAssumeRolePolicy", "PutUserPolicy", "PutRolePolicy", "PutGroupPolicy",
+    "CreatePolicyVersion", "AddUserToGroup", "RunInstances",
+    "CreateFunction20150331", "UpdateFunctionConfiguration20150331v2", "RegisterTaskDefinition", "CreateStack")
+| extend Req = parse_json(RequestParameters),
+    AWSAccountId = coalesce(RecipientAccountId, UserIdentityAccountId),
+    ActorArnLower = tolower(UserIdentityArn)
+| extend PolicyDoc = coalesce(tostring(Req.assumeRolePolicyDocument), tostring(Req.policyDocument), ""),
+    TargetPrincipal = coalesce(
+        tostring(Req.roleName), tostring(Req.userName), tostring(Req.groupName),
+        tostring(Req.role), tostring(Req.roleARN), tostring(Req.executionRoleArn),
+        tostring(Req.iamInstanceProfile.arn), tostring(Req.policyArn), ""),
+    SetAsDefault = tobool(Req.setAsDefault)
+| extend TargetKey = tolower(TargetPrincipal)
+| join kind=leftouter SensitiveCatalog on $left.AWSAccountId == $right.CatAccountId and $left.TargetKey == $right.ResourceArnPattern
+| join kind=leftouter ApprovedAutomation on $left.AWSAccountId == $right.AutoAccountId and $left.ActorArnLower == $right.PrincipalArnPattern
+| where isnull(ValidFrom) or not(TimeGenerated between (ValidFrom .. ValidTo))
+| extend EscalationVector = case(
+    EventName == "UpdateAssumeRolePolicy" and (PolicyDoc matches regex @"arn:aws[a-z-]*:iam::[0-9]{12}:root|""AWS""\s*:\s*""\*""|Federated|oidc" or AdminEquivalent == "true"),
+        "TrustPolicyBackdoorOrExternalPrincipal",
+    EventName in ("PutUserPolicy", "PutRolePolicy", "PutGroupPolicy") and PolicyDoc matches regex @"(?i)""Effect""\s*:\s*""Allow""[\s\S]{0,500}(""Action""\s*:\s*""\*""|iam:|sts:AssumeRole|secretsmanager:|kms:Decrypt)",
+        "InlinePolicyPrivilegeEscalation",
+    EventName == "CreatePolicyVersion" and SetAsDefault == true and PolicyDoc matches regex @"(?i)""Effect""\s*:\s*""Allow""[\s\S]{0,500}(""Action""\s*:\s*""\*""|iam:|sts:AssumeRole)",
+        "DefaultPolicyVersionEscalation",
+    EventName == "AddUserToGroup" and (AdminEquivalent == "true" or TargetKey has_any ("admin", "poweruser", "security", "prod")),
+        "PrivilegedGroupAddition",
+    EventName in ("RunInstances", "CreateFunction20150331", "UpdateFunctionConfiguration20150331v2", "RegisterTaskDefinition", "CreateStack") and isnotempty(TargetPrincipal) and AdminEquivalent == "true",
+        "SensitiveRolePassRoleExecution",
+    "")
+| where isnotempty(EscalationVector)
+| summarize
+    TimeGenerated = min(TimeGenerated),
+    LatestIngest = max(ingestion_time()),
+    ActionCount = count(),
+    Vectors = make_set(EscalationVector, 10),
+    Events = make_set(EventName, 10),
+    SampleRequestParams = tostring(take_any(RequestParameters)),
+    MfaContext = tostring(take_any(SessionMfaAuthenticated)),
+    AwsEventId = take_any(AwsEventId)
+    by AWSAccountId, AWSRegion, UserIdentityArn, TargetPrincipal, SourceIpAddress, UserAgent, Criticality
+| where LatestIngest > ago(15m)
+| extend AccountName = tostring(split(UserIdentityArn, "/")[-1]),
+    DynamicSeverity = iff(Criticality =~ "Critical" or tostring(Vectors) has "TrustPolicyBackdoor", "Critical", "High"),
+    VectorSummary = tostring(Vectors),
+    EventSummary = tostring(Events)
+| project TimeGenerated, AwsEventId, AWSAccountId, AWSRegion, AccountName, UserIdentityArn,
+    TargetPrincipal, VectorSummary, EventSummary, ActionCount, SourceIpAddress, UserAgent,
+    MfaContext, SampleRequestParams, DynamicSeverity

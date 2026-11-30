@@ -1,0 +1,48 @@
+// Standalone KQL for Analytic Rule: AWS SecOps P2-01b - AWS Network Firewall Correlated with VPC Flow, GuardDuty and IAM Changes
+// Rule File: analytics/P2-01b-network-firewall-vpc-guardduty-iam-correlated.yaml | Rule ID: REPLACE_WITH_RULE_GUID | Severity: High
+// Schedule: 15m / Lookback: 2h | REVIEW ONLY - Do not deploy/schedule without approval.
+// REVIEW ONLY. Validate AWSNetworkFirewallAlert, AWSVPCFlow, AWSGuardDuty, AWSCloudTrail via D01-D08.
+let CriticalAssets = _GetWatchlist('AWS_CriticalAssets')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project AssetAccountId=tostring(column_ifexists("AWSAccountId", "")), ResourceKey=tolower(tostring(column_ifexists("ResourceIdOrName", ""))),
+    AssetCriticality=tostring(column_ifexists("Criticality", ""));
+let NetFwAlerts = AWSNetworkFirewallAlert
+| where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+| extend InternalIp = iff(ipv4_is_private(SrcIp), SrcIp, iff(ipv4_is_private(DestIp), DestIp, "")),
+    ExternalIp = iff(ipv4_is_private(SrcIp) == false, SrcIp, iff(ipv4_is_private(DestIp) == false, DestIp, ""))
+| where isnotempty(InternalIp)
+| summarize AlertTime=min(TimeGenerated), FwHits=count(), Signatures=make_set(Signature, 10),
+    SignatureIds=make_set(SignatureId, 10), Verdicts=make_set(VerdictAction, 5), SampleSni=take_any(Sni)
+    by FirewallName, AvailabilityZone, InternalIp, ExternalIp, DestPort, Proto;
+let VpcContext = AWSVPCFlow
+| where TimeGenerated > ago(2h) and LogStatus == "OK"
+| extend OrigSrc = iff(isnotempty(PktSrcAddr), PktSrcAddr, SrcAddr)
+| where ipv4_is_private(OrigSrc)
+| summarize VpcBytes=sum(Bytes), AWSAccountId=take_any(AccountId), VpcId=take_any(VpcId),
+    InstanceId=take_any(InstanceId), InterfaceId=take_any(InterfaceId)
+    by InternalIp=OrigSrc;
+let GdIpFindings = AWSGuardDuty
+| where TimeGenerated > ago(2h)
+| summarize arg_max(TimeGenerated, *) by Id
+| extend InstanceId = tostring(ResourceDetails.instanceDetails.instanceId)
+| where isnotempty(InstanceId)
+| summarize GdTypes=make_set(ActivityType, 10) by AWSAccountId=AccountId, InstanceId;
+let NetOrIamChanges = AWSCloudTrail
+| where TimeGenerated > ago(2h) and ReadOnly == false and isempty(ErrorCode)
+| where EventSource in ("ec2.amazonaws.com", "network-firewall.amazonaws.com", "iam.amazonaws.com")
+| summarize ControlChanges=make_set(EventName, 10) by AWSAccountId=RecipientAccountId;
+NetFwAlerts
+| join kind=inner VpcContext on InternalIp
+| extend InstanceKey = tolower(InstanceId)
+| join kind=leftouter CriticalAssets on $left.AWSAccountId == $right.AssetAccountId and $left.InstanceKey == $right.ResourceKey
+| join kind=leftouter GdIpFindings on AWSAccountId, InstanceId
+| join kind=leftouter NetOrIamChanges on AWSAccountId
+| where array_length(GdTypes) > 0 or array_length(ControlChanges) > 0 or AssetCriticality in~ ("Critical", "High") or VpcBytes >= 20971520
+| extend SignatureSummary = tostring(Signatures),
+    GdSummary = tostring(coalesce(GdTypes, dynamic([]))),
+    ControlChangeSummary = tostring(coalesce(ControlChanges, dynamic([]))),
+    VpcBytesStr = tostring(VpcBytes)
+| project TimeGenerated=AlertTime, AWSAccountId, VpcId, InstanceId, InterfaceId,
+    AssetCriticality=coalesce(AssetCriticality, "Standard"), FirewallName,
+    SourceIpAddress=InternalIp, DestinationIpAddress=ExternalIp, DestPort, Proto,
+    SignatureSummary, SampleSni, VpcBytesStr, GdSummary, ControlChangeSummary
