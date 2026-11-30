@@ -1,0 +1,38 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: GuardDuty | Panel: identity-linked-guardduty-findings | Visualization: table | Mode: Analyst
+// Security Question: What concrete CloudTrail API mutations did the GuardDuty-flagged AccessKeyId execute?
+// Drill-Through: Copy AccessKeyId into Cross-Cloud Investigation Workbook (AccessKeyId parameter) to pivot into Entra ID and Defender XDR.
+// Empty/No-Data Contract: No IAM/AccessKey-linked GuardDuty findings observed in window.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+let GdIam = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, Id:string, AccountId:string, Region:string, Severity:real, ActivityType:string, ServiceDetails:dynamic, ResourceDetails:dynamic)[]),
+    (AWSGuardDuty | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, Id, AccountId, Region, Severity=todouble(Severity), ActivityType, ServiceDetails=todynamic(ServiceDetails), ResourceDetails=todynamic(ResourceDetails))
+| where (AccountFilter == "*" or AccountId == AccountFilter)
+| summarize arg_max(TimeGenerated, *) by Id
+| where tobool(ServiceDetails.archived) != true
+| extend AccessKeyId = tostring(ResourceDetails.accessKeyDetails.accessKeyId),
+    UserName = tostring(ResourceDetails.accessKeyDetails.userName)
+| where isnotempty(AccessKeyId)
+| project FindingId=Id, AccountId, Region, Severity, ActivityType, UserName, AccessKeyId, FindingTime=TimeGenerated;
+let TrailByKey = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, UserIdentityAccountId:string, UserIdentityAccessKeyId:string, EventName:string, ReadOnly:bool, SourceIpAddress:string)[]),
+    (AWSCloudTrail | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, UserIdentityAccountId, UserIdentityAccessKeyId, EventName, ReadOnly, SourceIpAddress)
+| summarize CtCalls=count(), MutatingApis=make_set_if(EventName, ReadOnly == false, 15), SourceIps=make_set(SourceIpAddress, 10)
+    by AccountId=UserIdentityAccountId, AccessKeyId=UserIdentityAccessKeyId;
+GdIam
+| join kind=leftouter TrailByKey on AccountId, AccessKeyId
+| order by Severity desc, CtCalls desc
+| take 5000

@@ -1,0 +1,33 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: Network | Panel: vpc-accept-reject-summary-trend | Visualization: timechart | Mode: All
+// Security Question: Are rejected scan bursts or anomalous egress spikes occurring across monitored VPCs?
+// Drill-Through: Inspect Panel 5.2 below and click a SourceIp row to drill into raw flows.
+// Empty/No-Data Contract: No AWS_VPCFlow_5m_CL or AWSVPCFlow events in window (check Tab 2 Data Health: AWSVPCFlow).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+let SummaryRows = union isfuzzy=true
+    (datatable(WindowStart:datetime, AccountId:string, Region:string, Action:string, FlowRecords:long)[]),
+    (AWS_VPCFlow_5m_CL | where WindowStart between (Start .. End) | project WindowStart, AccountId, Region, Action, FlowRecords)
+| where SummaryPref == "PreferSummary"
+| where (AccountFilter == "*" or AccountId == AccountFilter) and (RegionFilter == "*" or Region == RegionFilter)
+| summarize Flows=sum(FlowRecords) by TimeBucket=bin(WindowStart, 15m), Action;
+let HasSummary = toscalar(SummaryRows | summarize count() > 0);
+let RawFallbackRows = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, AccountId:string, Region:string, Action:string)[]),
+    (AWSVPCFlow | where TimeGenerated between (Start .. End) | project TimeGenerated, AccountId, Region, Action)
+| where SummaryPref == "RawOnly" or not(HasSummary)
+| where (AccountFilter == "*" or AccountId == AccountFilter) and (RegionFilter == "*" or Region == RegionFilter)
+| summarize Flows=count() by TimeBucket=bin(TimeGenerated, 15m), Action;
+union SummaryRows, RawFallbackRows
+| order by TimeBucket asc
+| take 5000

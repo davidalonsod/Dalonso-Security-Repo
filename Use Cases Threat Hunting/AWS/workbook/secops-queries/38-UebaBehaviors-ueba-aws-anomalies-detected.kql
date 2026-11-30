@@ -1,0 +1,38 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: UebaBehaviors | Panel: ueba-aws-anomalies-detected | Visualization: table | Mode: All
+// Security Question: Which AWS identities triggered statistical or UEBA baseline anomalies across CloudTrail and GuardDuty?
+// Drill-Through: Click Actor to populate SelectedPrincipal and correlate with deterministic alerts in Tab 10.
+// Empty/No-Data Contract: No AWS anomalies fired in the Anomalies table during the selected window.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, RuleStatus:string, Score:real, AnomalyTemplateName:string, RuleName:string, UserPrincipalName:string, UserName:string, SourceIpAddress:string, SourceLocation:dynamic, Tactics:string, Techniques:string, Description:string, AnomalyReasons:dynamic, AnomalyDetails:dynamic, Entities:dynamic)[]),
+    (Anomalies | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, RuleStatus, Score=todouble(Score), AnomalyTemplateName, RuleName, UserPrincipalName, UserName, SourceIpAddress, SourceLocation=todynamic(SourceLocation), Tactics, Techniques, Description, AnomalyReasons=todynamic(AnomalyReasons), AnomalyDetails=todynamic(AnomalyDetails), Entities=todynamic(Entities))
+| where AnomalyTemplateName has_any ("AwsCloudTrail", "AWS", "GuardDuty")
+    or RuleName has_any ("AwsCloudTrail", "AWS", "GuardDuty")
+    or Description has_any ("AWS CloudTrail", "AWS GuardDuty", "AWS Security Token Service", "AWS Secrets Manager")
+| extend AwsAnomalyDomain = case(
+    AnomalyTemplateName has "GuardDuty" or RuleName has "GuardDuty", "🔴 AWS GuardDuty UEBA Anomaly",
+    AnomalyTemplateName has "AssumeRole", "🟠 AWS STS AssumeRole UEBA Anomaly",
+    AnomalyTemplateName has "Secret" or AnomalyTemplateName has "KMS", "🔴 AWS Secrets/KMS UEBA Anomaly",
+    AnomalyTemplateName has "Privilege" or AnomalyTemplateName has "IAM", "🔴 AWS IAM Privilege UEBA Anomaly",
+    AnomalyTemplateName has "Federated" or AnomalyTemplateName has "SAML", "🟠 AWS Federated/SAML UEBA Anomaly",
+    AnomalyTemplateName has "Logon", "🟠 AWS ConsoleLogin UEBA Anomaly",
+    "🟡 AWS 21-Day ML Volume Anomaly"),
+    Actor = coalesce(iff(isnotempty(UserPrincipalName), UserPrincipalName, ""), UserName)
+| project TimeGenerated, AwsAnomalyDomain, RuleStatus, Score=round(Score, 2),
+    AnomalyName=coalesce(iff(isnotempty(AnomalyTemplateName), AnomalyTemplateName, ""), RuleName),
+    Actor, SourceIpAddress, SourceLocation, Tactics, Techniques, Description, AnomalyReasons, Entities
+| order by Score desc, TimeGenerated desc
+| take 5000

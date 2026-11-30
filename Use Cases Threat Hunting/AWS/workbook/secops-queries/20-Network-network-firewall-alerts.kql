@@ -1,0 +1,26 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: Network | Panel: network-firewall-alerts | Visualization: table | Mode: All
+// Security Question: Which Network Firewall threat signatures fired, and were any high-risk connections passed instead of dropped?
+// Drill-Through: Click SrcIp to inspect Panel 5.4 raw flows or Tab 10 Cross-Cloud Pivot.
+// Empty/No-Data Contract: No AWSNetworkFirewallAlert records in window (table is NOT_CONNECTED or zero alerts fired; verify Tab 2).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, FirewallName:string, AvailabilityZone:string, VerdictAction:string, AlertAction:string, Severity:string, Category:string, SignatureId:string, Signature:string, SrcIp:string, DestIp:string, Sni:string)[]),
+    (AWSNetworkFirewallAlert | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, FirewallName, AvailabilityZone, VerdictAction, AlertAction, Severity=tostring(Severity), Category, SignatureId=tostring(SignatureId), Signature, SrcIp, DestIp, Sni)
+| summarize Hits=count(), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated),
+    SampleSnis=make_set(Sni, 10), DestIps=make_set(DestIp, 10)
+    by FirewallName, AvailabilityZone, VerdictAction, AlertAction, Severity, Category, SignatureId, Signature, SrcIp
+| order by VerdictAction asc, Hits desc
+| take 5000

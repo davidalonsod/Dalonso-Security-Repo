@@ -1,0 +1,33 @@
+// REVIEW ONLY workbook query: 🪪 1.2 AWS-to-Entra Identity Mapping Health (`AWS_EntraIdentityMap`)
+let AccountFilter = trim(" ", base64_decode_tostring("{AwsAccount:base64}"));
+let UseAllAccounts = AccountFilter in ("", "*");
+union isfuzzy=true
+  (datatable(SearchKey:string)[]),
+  (_GetWatchlist('AWS_EntraIdentityMap'))
+| where isnotempty(tostring(column_ifexists("SearchKey", "")))
+| extend AWSAccountId=tostring(column_ifexists("AWSAccountId", "")),
+    AwsAccessKeyId=tostring(column_ifexists("AwsAccessKeyId", "")),
+    AwsPrincipalArn=tostring(column_ifexists("AwsPrincipalArn", "")),
+    EntraTenantId=tostring(column_ifexists("EntraTenantId", "")),
+    EntraObjectId=tostring(column_ifexists("EntraObjectId", "")),
+    IdentityType=tostring(column_ifexists("IdentityType", "")),
+    AppClientId=tostring(column_ifexists("AppClientId", "")),
+    Verified=tostring(column_ifexists("Verified", "")),
+    MappingEvidence=tostring(column_ifexists("MappingEvidence", "")),
+    From=todatetime(column_ifexists("ValidFromUtc", "")),
+    To=todatetime(column_ifexists("ValidToUtc", ""))
+| where UseAllAccounts or AWSAccountId == AccountFilter
+| summarize Rows=count(), take_any(*) by AwsAccessKeyId, AwsPrincipalArn, AWSAccountId
+| extend State=case(
+    Rows != 1, "🟠 REVIEW: duplicate rows for same AWS key/principal; rejected by rules",
+    tolower(Verified) != "true" or isempty(MappingEvidence), "🔴 REJECT: Verified!=true or MappingEvidence empty",
+    isnull(toguid(EntraTenantId)) or isnull(toguid(EntraObjectId)), "🔴 REJECT: invalid EntraTenantId or EntraObjectId GUID",
+    IdentityType !in ("User", "ServicePrincipal"), "🔴 REJECT: IdentityType must be User or ServicePrincipal",
+    IdentityType == "ServicePrincipal" and isnull(toguid(AppClientId)), "🔴 REJECT: ServicePrincipal missing AppClientId GUID",
+    isnull(From) or isnull(To) or To < From, "🔴 REJECT: invalid ValidFromUtc/ValidToUtc interval",
+    isempty(AwsAccessKeyId) or isempty(AwsPrincipalArn) or isempty(AWSAccountId), "🔴 REJECT: incomplete AWS key/ARN/account",
+    To < now(), "🟡 EXPIRED: valid only for historical events inside [From .. To]",
+    From > now(), "🟡 FUTURE: validity window has not started yet",
+    "🟢 VALID: active & accepted by cross-cloud analytic rules")
+| project State, AWSAccountId, AwsAccessKeyId, AwsPrincipalArn, IdentityType, EntraTenantId, EntraObjectId, AppClientId, From, To, Rows
+| take 5000

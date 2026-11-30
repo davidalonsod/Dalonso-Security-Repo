@@ -1,0 +1,39 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: Containers | Panel: guardduty-and-cloudtrail-container-context | Visualization: table | Mode: All
+// Security Question: Are GuardDuty EKS/ECS findings or EKS cluster access-policy changes occurring alongside Kubernetes API anomalies?
+// Drill-Through: Correlate ClusterOrResource with P1-04b analytic rule.
+// Empty/No-Data Contract: No GuardDuty EKS/ECS findings or EKS control-plane mutations observed in window.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+let GdContainers = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, Id:string, AccountId:string, Region:string, ServiceDetails:dynamic, ResourceDetails:dynamic, ActivityType:string, Severity:real)[]),
+    (AWSGuardDuty | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, Id, AccountId, Region, ServiceDetails=todynamic(ServiceDetails), ResourceDetails=todynamic(ResourceDetails), ActivityType, Severity=todouble(Severity))
+| where (AccountFilter == "*" or AccountId == AccountFilter) and (RegionFilter == "*" or Region == RegionFilter)
+| summarize arg_max(TimeGenerated, *) by Id
+| where tobool(ServiceDetails.archived) != true
+| where ActivityType has_any (":Kubernetes/", ":ECS/", ":Container/") or isnotempty(tostring(ResourceDetails.eksClusterDetails.name))
+| project TimeGenerated, Source="AWSGuardDuty", AccountId, Region,
+    ClusterOrResource=coalesce(iff(isnotempty(tostring(ResourceDetails.eksClusterDetails.name)), tostring(ResourceDetails.eksClusterDetails.name), ""), Id),
+    Signal=ActivityType, ActorOrSeverity=strcat("Severity:", Severity);
+let EksControl = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, EventSource:string, ReadOnly:bool, RecipientAccountId:string, AWSRegion:string, RequestParameters:string, EventName:string, UserIdentityArn:string)[]),
+    (AWSCloudTrail | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, EventSource, ReadOnly, RecipientAccountId, AWSRegion, RequestParameters, EventName, UserIdentityArn)
+| where EventSource == "eks.amazonaws.com" and ReadOnly == false
+| where (AccountFilter == "*" or RecipientAccountId == AccountFilter) and (RegionFilter == "*" or AWSRegion == RegionFilter)
+| project TimeGenerated, Source="AWSCloudTrail:EKS", AccountId=RecipientAccountId, Region=AWSRegion,
+    ClusterOrResource=tostring(parse_json(RequestParameters).name), Signal=EventName, ActorOrSeverity=UserIdentityArn;
+union GdContainers, EksControl
+| order by TimeGenerated desc
+| take 5000

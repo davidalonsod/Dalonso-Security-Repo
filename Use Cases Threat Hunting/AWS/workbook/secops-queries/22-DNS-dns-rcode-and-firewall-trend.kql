@@ -1,0 +1,34 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: DNS | Panel: dns-rcode-and-firewall-trend | Visualization: timechart | Mode: All
+// Security Question: Are NXDOMAIN bursts (DGA) or DNS Firewall blocks spiking in any VPC?
+// Drill-Through: Review Panel 6.2 below to identify the exact originating SrcAddr and InstanceId.
+// Empty/No-Data Contract: No AWS_Route53_5m_CL or AWSRoute53Resolver logs in window (verify AWSRoute53Resolver connector in Tab 2).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+let SummaryDns = union isfuzzy=true
+    (datatable(WindowStart:datetime, AccountId:string, Region:string, NxDomainCount:long, FirewallBlocks:long, LongLabelQueries:long)[]),
+    (AWS_Route53_5m_CL | where WindowStart between (Start .. End) | project WindowStart, AccountId, Region, NxDomainCount, FirewallBlocks, LongLabelQueries)
+| where SummaryPref == "PreferSummary"
+| where (AccountFilter == "*" or AccountId == AccountFilter) and (RegionFilter == "*" or Region == RegionFilter)
+| summarize NxDomains=sum(NxDomainCount), FirewallBlocks=sum(FirewallBlocks), LongLabelQueries=sum(LongLabelQueries) by TimeBucket=bin(WindowStart, 15m);
+let HasSummary = toscalar(SummaryDns | summarize count() > 0);
+let RawDns = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, AccountId:string, Region:string, QueryName:string, Rcode:string, FirewallRuleAction:string)[]),
+    (AWSRoute53Resolver | where TimeGenerated between (Start .. End) | project TimeGenerated, AccountId, Region, QueryName, Rcode, FirewallRuleAction)
+| where SummaryPref == "RawOnly" or not(HasSummary)
+| where (AccountFilter == "*" or AccountId == AccountFilter) and (RegionFilter == "*" or Region == RegionFilter)
+| extend LeftLen = strlen(tostring(split(trim_end('.', QueryName), ".")[0]))
+| summarize NxDomains=countif(Rcode =~ "NXDOMAIN"), FirewallBlocks=countif(FirewallRuleAction =~ "BLOCK"), LongLabelQueries=countif(LeftLen >= 32) by TimeBucket=bin(TimeGenerated, 15m);
+union SummaryDns, RawDns
+| order by TimeBucket asc
+| take 5000

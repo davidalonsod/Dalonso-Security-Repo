@@ -1,0 +1,31 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: IdentityControlPlane | Panel: analyst-error-principals-and-raw-trail | Visualization: table | Mode: Analyst
+// Security Question: Which principals are hitting AccessDenied walls (automated/AI recon), or what APIs did SelectedPrincipal/SelectedIp invoke?
+// Drill-Through: Click a principal or IP in earlier panels (or type into SelectedPrincipal / SelectedIp above) to drill down.
+// Empty/No-Data Contract: No principals hit >=10 AccessDenied errors, and no events matched SelectedPrincipal/SelectedIp.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, RecipientAccountId:string, AWSRegion:string, UserIdentityArn:string, UserIdentityAccessKeyId:string, SourceIpAddress:string, UserAgent:string, EventName:string, ErrorCode:string)[]),
+    (AWSCloudTrail | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, RecipientAccountId, AWSRegion, UserIdentityArn, UserIdentityAccessKeyId, SourceIpAddress, UserAgent, EventName, ErrorCode)
+| where (AccountFilter == "*" or RecipientAccountId == AccountFilter) and (RegionFilter == "*" or AWSRegion == RegionFilter)
+| where (SelectedPrincipalFilter != "*" and UserIdentityArn has SelectedPrincipalFilter)
+    or (SelectedIpFilter != "*" and SourceIpAddress == SelectedIpFilter)
+    or isnotempty(ErrorCode)
+| summarize Events=count(), DeniedCount=countif(isnotempty(ErrorCode)), DistinctApis=dcount(EventName),
+    SampleEvents=make_set(EventName, 20), ErrorCodes=make_set(ErrorCode, 10), LastSeen=max(TimeGenerated)
+    by RecipientAccountId, AWSRegion, UserIdentityArn, UserIdentityAccessKeyId, SourceIpAddress, UserAgent
+| where SelectedPrincipalFilter != "*" or SelectedIpFilter != "*" or DeniedCount >= 10
+| order by DeniedCount desc, LastSeen desc
+| take 5000

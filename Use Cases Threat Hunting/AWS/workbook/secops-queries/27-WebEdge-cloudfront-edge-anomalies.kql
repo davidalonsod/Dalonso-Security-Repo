@@ -1,0 +1,34 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: WebEdge | Panel: cloudfront-edge-anomalies | Visualization: table | Mode: All
+// Security Question: Is CloudFront connected, and are signed URLs/cookies being abused or origin paths enumerated?
+// Drill-Through: Validate AWSCloudFront_AccessLog_CL schema via discovery/D08 if CloudFront logs are stored in S3.
+// Empty/No-Data Contract: AWSCloudFront_AccessLog_CL is not connected in this workspace or zero edge anomalies matched thresholds.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(HostHeader:string, ClientIp:string, Requests:long, Error4xx5xx:long, DistinctUris:long, SignedRequests:long, SampleUa:string)[]),
+    (AWSCloudFront_AccessLog_CL
+     | where TimeGenerated between (Start .. End)
+     | extend ClientIp = tostring(column_ifexists("c_ip_s", "")),
+         HostHeader = tostring(column_ifexists("cs_host_s", "")),
+         UriStem = tostring(column_ifexists("cs_uri_stem_s", "")),
+         UriQuery = tostring(column_ifexists("cs_uri_query_s", "")),
+         StatusCode = toint(column_ifexists("sc_status_d", 0)),
+         UserAgent = tostring(column_ifexists("cs_user_agent_s", ""))
+     | summarize Requests=count(), Error4xx5xx=countif(StatusCode >= 400), DistinctUris=dcount(UriStem),
+         SignedRequests=countif(UriQuery has "Key-Pair-Id="), SampleUa=take_any(UserAgent)
+         by HostHeader, ClientIp
+     | where Error4xx5xx >= 40 or SignedRequests >= 20 or SampleUa matches regex @"(?i)(artex-enrich/|norma/|sqlmap|nuclei|ffuf)"
+     | project HostHeader, ClientIp, Requests, Error4xx5xx, DistinctUris, SignedRequests, SampleUa)
+| order by Error4xx5xx desc
+| take 5000

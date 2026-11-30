@@ -1,0 +1,38 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: CoverageOperations | Panel: incident-outcomes-mttr-and-fidelity | Visualization: table | Mode: All
+// Security Question: Which AWS detections produce true positives versus benign/false-positive noise, and what are SOC MTTA/MTTR metrics?
+// Drill-Through: Prioritize rules with NoisyTuningCandidate == true for watchlist tuning (AWS_ApprovedAutomationPrincipals / AWS_TrustedDomainsAndScanners).
+// Empty/No-Data Contract: No AWS-related SecurityIncident records in the selected window.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, IncidentName:string, Title:string, Severity:string, Status:string, Classification:string, CreatedTime:datetime, FirstModifiedTime:datetime, ClosedTime:datetime)[]),
+    (SecurityIncident | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, IncidentName, Title, Severity, Status, Classification, CreatedTime, FirstModifiedTime, ClosedTime)
+| summarize arg_max(TimeGenerated, *) by IncidentName
+| where Title has_any ("AWS", "GuardDuty", "CloudTrail", "Route 53", "WAF", "VPC", "EKS", "S3")
+| extend TriageMinutes = iff(FirstModifiedTime > CreatedTime, round(datetime_diff('second', FirstModifiedTime, CreatedTime) / 60.0, 1), real(null)),
+    CloseMinutes = iff(Status == "Closed" and ClosedTime > CreatedTime, round(datetime_diff('second', ClosedTime, CreatedTime) / 60.0, 1), real(null)),
+    Outcome = iff(isempty(Classification), "OpenOrUnclassified", Classification)
+| summarize
+    TotalIncidents = count(),
+    OpenIncidents = countif(Status != "Closed"),
+    TruePositives = countif(Outcome == "TruePositive"),
+    BenignPositives = countif(Outcome == "BenignPositive"),
+    FalsePositives = countif(Outcome == "FalsePositive"),
+    MeanTimeToAckMin = round(avg(TriageMinutes), 1),
+    MeanTimeToCloseMin = round(avg(CloseMinutes), 1)
+    by Title, Severity
+| extend NoisyTuningCandidate = (FalsePositives + BenignPositives >= 3 and TruePositives == 0)
+| order by NoisyTuningCandidate desc, TotalIncidents desc
+| take 5000

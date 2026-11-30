@@ -1,0 +1,33 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: WebEdge | Panel: waf-targeted-hosts-and-bypass-candidates | Visualization: table | Mode: All
+// Security Question: Which attacker IPs triggered >= 10 WAF blocks and also achieved HTTP 2xx/3xx ALLOW responses on the same host?
+// Drill-Through: Click ClientIp to set SelectedIp and inspect downstream VPC/Entra/XDR activity.
+// Empty/No-Data Contract: No ClientIp exhibited both repeated WAF blocks (>=10) and allowed 2xx/3xx responses in window.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, WebAclId:string, HttpSourceName:string, Headers:dynamic, Uri:string, Action:string, ResponseCodeSent:int, NonTerminatingMatchingRules:dynamic, TerminatingRuleId:string, ClientIp:string, Country:string, Ja3Fingerprint:string)[]),
+    (AWSWAF | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, WebAclId, HttpSourceName, Headers=todynamic(Headers), Uri, Action, ResponseCodeSent, NonTerminatingMatchingRules=todynamic(NonTerminatingMatchingRules), TerminatingRuleId, ClientIp, Country, Ja3Fingerprint)
+| mv-apply Hdr = Headers on (
+    summarize HostHeader = take_anyif(tostring(Hdr.value), tolower(tostring(Hdr.name)) == "host")
+)
+| extend CleanUri = tostring(split(Uri, "?")[0])
+| summarize TotalReqs=count(), BlockedReqs=countif(Action == "BLOCK"),
+    Allowed2xx3xx=countif(Action == "ALLOW" and ResponseCodeSent between (200 .. 399)),
+    CountModeMatches=countif(array_length(NonTerminatingMatchingRules) > 0),
+    MatchedRules=make_set(TerminatingRuleId, 10), TargetedUris=make_set(CleanUri, 10)
+    by WebAclId, HttpSourceName, HostHeader=coalesce(iff(isnotempty(HostHeader), HostHeader, ""), "UnknownHost"), ClientIp, Country, Ja3Fingerprint
+| where BlockedReqs >= 10 and (Allowed2xx3xx > 0 or CountModeMatches > 0)
+| order by Allowed2xx3xx desc, BlockedReqs desc
+| take 5000

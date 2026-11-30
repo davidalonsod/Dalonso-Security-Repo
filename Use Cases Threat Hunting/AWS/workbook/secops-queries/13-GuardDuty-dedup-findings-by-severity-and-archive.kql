@@ -1,0 +1,30 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: GuardDuty | Panel: dedup-findings-by-severity-and-archive | Visualization: barchart | Mode: All
+// Security Question: How many unique active vs. archived GuardDuty findings exist across threat categories?
+// Drill-Through: Focus triage on Active High/Medium findings in Panel 4.2 below.
+// Empty/No-Data Contract: No AWSGuardDuty findings in window (check Tab 2 Data Health to confirm AWSGuardDuty ingestion).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, Id:string, AccountId:string, Region:string, ServiceDetails:dynamic, Severity:real, ActivityType:string)[]),
+    (AWSGuardDuty | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, Id, AccountId, Region, ServiceDetails=todynamic(ServiceDetails), Severity=todouble(Severity), ActivityType)
+| where (AccountFilter == "*" or AccountId == AccountFilter) and (RegionFilter == "*" or Region == RegionFilter)
+| summarize arg_max(TimeGenerated, *) by Id
+| extend ArchiveState = iff(tobool(ServiceDetails.archived) == true, "Archived", "Active"),
+    SeverityBand = case(Severity >= 7.0, "High", Severity >= 4.0, "Medium", "Low"),
+    ThreatPurpose = tostring(split(ActivityType, ":")[0])
+| where SeverityFilter == "*" or SeverityBand =~ SeverityFilter
+| summarize UniqueFindings=count() by ThreatPurpose, strcat(ArchiveState, ":", SeverityBand)
+| order by UniqueFindings desc
+| take 5000

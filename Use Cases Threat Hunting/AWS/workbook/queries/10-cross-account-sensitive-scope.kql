@@ -1,0 +1,50 @@
+// REVIEW ONLY workbook query: 🔑 4.2 Cross-Account Secrets Manager Reads (`Caller Account != Resource Account`)
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let AccountFilter = trim(" ", base64_decode_tostring("{AwsAccount:base64}"));
+let UseAllAccounts = AccountFilter in ("", "*");
+let SafeCloudTrail = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, AwsEventId:string, EventSource:string, EventName:string, AWSRegion:string,
+    RecipientAccountId:string, UserIdentityAccountId:string, UserIdentityType:string, UserIdentityArn:string,
+    UserIdentityAccessKeyId:string, SourceIpAddress:string, UserAgent:string,
+    ErrorCode:string, ErrorMessage:string, RequestParameters:string, ResponseElements:string, Resources:string,
+    ManagementEvent:bool, ReadOnly:bool, SessionMfaAuthenticated:string)[]),
+  (AWSCloudTrail
+   | where TimeGenerated between (Start .. End)
+   | project TimeGenerated, AwsEventId, EventSource, EventName, AWSRegion, RecipientAccountId,
+       UserIdentityAccountId, UserIdentityType, UserIdentityArn,
+       UserIdentityAccessKeyId, SourceIpAddress, UserAgent, ErrorCode, ErrorMessage,
+       RequestParameters, ResponseElements, Resources, ManagementEvent, ReadOnly, SessionMfaAuthenticated);
+let IdentityMap = union isfuzzy=true
+  (datatable(SearchKey:string)[]),
+  (_GetWatchlist('AWS_EntraIdentityMap'))
+| where isnotempty(tostring(column_ifexists("SearchKey", "")))
+| extend VerifiedVal = tolower(tostring(column_ifexists("Verified", ""))),
+    MappingEvidenceVal = tostring(column_ifexists("MappingEvidence", ""))
+| where VerifiedVal == "true" and isnotempty(MappingEvidenceVal)
+| project AwsAccessKeyId=tostring(column_ifexists("AwsAccessKeyId", "")),
+    AwsPrincipalArn=tostring(column_ifexists("AwsPrincipalArn", "")),
+    AWSAccountId=tostring(column_ifexists("AWSAccountId", "")),
+    EntraTenantId=tolower(tostring(column_ifexists("EntraTenantId", ""))),
+    EntraObjectId=tolower(tostring(column_ifexists("EntraObjectId", ""))),
+    IdentityType=tostring(column_ifexists("IdentityType", "")),
+    AppClientId=tolower(tostring(column_ifexists("AppClientId", ""))),
+    ValidFrom=todatetime(column_ifexists("ValidFromUtc", "")),
+    ValidTo=todatetime(column_ifexists("ValidToUtc", ""))
+| summarize MappingRows=count(), take_any(*) by AwsAccessKeyId, AwsPrincipalArn, AWSAccountId
+| where MappingRows == 1 and isnotempty(EntraTenantId) and isnotempty(EntraObjectId);
+SafeCloudTrail
+| where UseAllAccounts or UserIdentityAccountId == AccountFilter or RecipientAccountId == AccountFilter
+| where EventSource == "secretsmanager.amazonaws.com" and EventName == "GetSecretValue"
+| where isempty(ErrorCode) and isempty(ErrorMessage)
+| where isnotempty(UserIdentityAccountId) and isnotempty(RecipientAccountId)
+    and UserIdentityAccountId != RecipientAccountId
+| project AwsTime=TimeGenerated, AwsEventId, AWSAccountId=UserIdentityAccountId,
+    RecipientAccountId, AWSRegion, AwsAccessKeyId=UserIdentityAccessKeyId, AwsPrincipalArn=UserIdentityArn, SourceIpAddress
+| join kind=leftouter IdentityMap on AWSAccountId, AwsAccessKeyId, AwsPrincipalArn
+| extend BridgeState=iff(isnotempty(EntraObjectId) and AwsTime between (ValidFrom .. ValidTo),
+    "🟢 VERIFIED at AWS event time", "🔴 UNMAPPED / OUTSIDE VALIDITY")
+| project AwsTime, BridgeState, CallerAccountId=AWSAccountId, ResourceOwnerAccountId=RecipientAccountId,
+    AWSRegion, AwsPrincipalArn, AwsAccessKeyId, SourceIpAddress, EntraTenantId, EntraObjectId, AwsEventId
+| order by AwsTime desc
+| take 5000

@@ -1,0 +1,26 @@
+// REVIEW ONLY workbook query: 🗺️ 5.1 AWS CloudTrail Activity World Map (Bubble Size = Events · Color = Denied/Mutating Risk %)
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let AccountFilter = trim(" ", base64_decode_tostring("{AwsAccount:base64}"));
+let UseAllAccounts = AccountFilter in ("", "*");
+union isfuzzy=true
+  (datatable(TimeGenerated:datetime, RecipientAccountId:string, UserIdentityAccountId:string, SourceIpAddress:string, ErrorCode:string, ReadOnly:bool, UserIdentityArn:string)[]),
+  (AWSCloudTrail | where TimeGenerated between (Start .. End)
+   | project TimeGenerated, RecipientAccountId, UserIdentityAccountId, SourceIpAddress, ErrorCode, ReadOnly, UserIdentityArn)
+| where (UseAllAccounts or RecipientAccountId == AccountFilter or UserIdentityAccountId == AccountFilter)
+| where isnotempty(SourceIpAddress) and isnotnull(parse_ipv4(SourceIpAddress)) and not(ipv4_is_private(SourceIpAddress))
+| extend Geo = geo_info_from_ip_address(SourceIpAddress)
+| extend Country = tostring(Geo.country),
+    City = coalesce(iff(isnotempty(tostring(Geo.city)), tostring(Geo.city), ""), tostring(Geo.country)),
+    Latitude = todouble(Geo.latitude),
+    Longitude = todouble(Geo.longitude)
+| where isnotnull(Latitude) and isnotnull(Longitude) and isnotempty(City)
+| summarize TotalEvents = count(),
+    DeniedCalls = countif(isnotempty(ErrorCode)),
+    MutatingCalls = countif(ReadOnly == false),
+    UniqueIps = dcount(SourceIpAddress),
+    UniquePrincipals = dcount(UserIdentityArn)
+    by Country, City, Latitude, Longitude
+| extend RiskRate = round(todouble(DeniedCalls + MutatingCalls) / todouble(max_of(TotalEvents, 1)) * 100.0, 2)
+| order by TotalEvents desc
+| take 1000

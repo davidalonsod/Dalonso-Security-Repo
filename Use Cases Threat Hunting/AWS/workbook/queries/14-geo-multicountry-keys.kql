@@ -1,0 +1,46 @@
+// REVIEW ONLY workbook query: ✈️ 5.4 Multi-Country AWS Access Key Activity (Potential Credential Theft / Session Replay)
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let AccountFilter = trim(" ", base64_decode_tostring("{AwsAccount:base64}"));
+let UseAllAccounts = AccountFilter in ("", "*");
+let IdentityMap = union isfuzzy=true
+  (datatable(SearchKey:string)[]),
+  (_GetWatchlist('AWS_EntraIdentityMap'))
+| where isnotempty(tostring(column_ifexists("SearchKey", "")))
+| extend VerifiedVal = tolower(tostring(column_ifexists("Verified", ""))),
+    MappingEvidenceVal = tostring(column_ifexists("MappingEvidence", ""))
+| where VerifiedVal == "true" and isnotempty(MappingEvidenceVal)
+| project AwsAccessKeyId=tostring(column_ifexists("AwsAccessKeyId", "")),
+    AwsPrincipalArn=tostring(column_ifexists("AwsPrincipalArn", "")),
+    AWSAccountId=tostring(column_ifexists("AWSAccountId", "")),
+    EntraTenantId=tolower(tostring(column_ifexists("EntraTenantId", ""))),
+    EntraObjectId=tolower(tostring(column_ifexists("EntraObjectId", ""))),
+    IdentityType=tostring(column_ifexists("IdentityType", "")),
+    AppClientId=tolower(tostring(column_ifexists("AppClientId", ""))),
+    ValidFrom=todatetime(column_ifexists("ValidFromUtc", "")),
+    ValidTo=todatetime(column_ifexists("ValidToUtc", ""))
+| summarize MappingRows=count(), take_any(*) by AwsAccessKeyId, AwsPrincipalArn, AWSAccountId
+| where MappingRows == 1 and isnotempty(EntraTenantId) and isnotempty(EntraObjectId);
+union isfuzzy=true
+  (datatable(TimeGenerated:datetime, RecipientAccountId:string, UserIdentityAccountId:string, UserIdentityAccessKeyId:string, UserIdentityArn:string, SourceIpAddress:string, EventName:string, ErrorCode:string)[]),
+  (AWSCloudTrail | where TimeGenerated between (Start .. End)
+   | project TimeGenerated, RecipientAccountId, UserIdentityAccountId, UserIdentityAccessKeyId, UserIdentityArn, SourceIpAddress, EventName, ErrorCode)
+| where (UseAllAccounts or RecipientAccountId == AccountFilter or UserIdentityAccountId == AccountFilter)
+| where isnotempty(UserIdentityAccessKeyId) and isnotempty(SourceIpAddress) and isnotnull(parse_ipv4(SourceIpAddress)) and not(ipv4_is_private(SourceIpAddress))
+| extend Geo = geo_info_from_ip_address(SourceIpAddress)
+| extend Country = tostring(Geo.country), City = tostring(Geo.city)
+| where isnotempty(Country)
+| summarize DistinctCountries = dcount(Country), Countries = make_set(Country, 10), Cities = make_set(City, 10),
+    DistinctIps = dcount(SourceIpAddress), SourceIps = make_set(SourceIpAddress, 10),
+    Events = count(), DeniedCalls = countif(isnotempty(ErrorCode)), SampleApis = make_set(EventName, 10),
+    FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+    by AWSAccountId = UserIdentityAccountId, AwsAccessKeyId = UserIdentityAccessKeyId, AwsPrincipalArn = UserIdentityArn
+| where DistinctCountries >= 2
+| join kind=leftouter IdentityMap on AWSAccountId, AwsAccessKeyId, AwsPrincipalArn
+| extend CompromiseRisk = case(
+    DistinctCountries >= 3 or isempty(EntraObjectId), "🔴 CRITICAL - Multi-Country Unmapped / Replay Likely",
+    "🟠 HIGH - Multi-Country Access Key Activity"),
+    BridgeState = iff(isnotempty(EntraObjectId), strcat("🟢 Verified (", EntraObjectId, ")"), "🔴 UNMAPPED KEY")
+| project CompromiseRisk, BridgeState, AWSAccountId, AwsAccessKeyId, AwsPrincipalArn, DistinctCountries, Countries, Cities, DistinctIps, Events, DeniedCalls, SourceIps, SampleApis, FirstSeen, LastSeen
+| order by DistinctCountries desc, Events desc
+| take 5000

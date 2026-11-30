@@ -1,0 +1,30 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: WebEdge | Panel: waf-allowed-vs-blocked-attack-trend | Visualization: barchart | Mode: All
+// Security Question: Are web exploit campaigns being blocked cleanly, or are suspicious requests slipping through as ALLOW?
+// Drill-Through: Inspect Panel 7.2 below for specific hosts, URIs, and attacker IPs.
+// Empty/No-Data Contract: No AWSWAF suspicious/blocked records in window (verify AWSWAF connector status in Tab 2).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, Action:string, NonTerminatingMatchingRules:dynamic)[]),
+    (AWSWAF | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, Action, NonTerminatingMatchingRules=todynamic(NonTerminatingMatchingRules))
+| extend HasNonTermMatch = array_length(NonTerminatingMatchingRules) > 0
+| where isnotempty(Action) and (Action != "ALLOW" or HasNonTermMatch)
+| extend TrafficOutcome = case(
+    Action == "ALLOW" and HasNonTermMatch, "ALLOW_WITH_COUNT_MODE_MATCH",
+    Action == "BLOCK", "BLOCKED",
+    strcat("CHALLENGE_OR_", Action))
+| summarize Requests=count() by bin(TimeGenerated, 15m), TrafficOutcome
+| order by TimeGenerated asc
+| take 5000

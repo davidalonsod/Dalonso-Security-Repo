@@ -1,0 +1,41 @@
+// REVIEW ONLY workbook query: 9.5 All AWS CloudTrail UEBA Behaviors & Explainable Anomaly Insights (`SentinelBehaviorInfo` + `Entities`)
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let AwsBehaviors = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, BehaviorId:string, Title:string, ActionType:string, Categories:string, AttackTechniques:string, DataSources:string, Description:string, Insights:string, AdditionalFields:string, AccountUpn:string)[]),
+    (SentinelBehaviorInfo | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, BehaviorId, Title, ActionType, Categories, AttackTechniques, DataSources, Description, Insights, AdditionalFields, AccountUpn),
+    (BehaviorInfo | where TimeGenerated between (Start .. End) and ServiceSource == "Microsoft Sentinel"
+     | project TimeGenerated, BehaviorId, Title=tostring(column_ifexists("Title", ActionType)), ActionType, Categories, AttackTechniques, DataSources, Description, Insights=tostring(column_ifexists("Insights", "")), AdditionalFields, AccountUpn)
+| where DataSources has_any ("AWS", "CloudTrail", "Amazon") or AdditionalFields has "AWSCloudTrail";
+let AwsEntities = union isfuzzy=true
+    (datatable(BehaviorId:string, EntityType:string, EntityRole:string, CloudPlatform:string, CloudResource:string, CloudResourceType:string, CloudSubscriptionId:string, AccountName:string, RemoteIP:string)[]),
+    (SentinelBehaviorEntities | where TimeGenerated between (Start .. End)
+     | project BehaviorId, EntityType, EntityRole, CloudPlatform, CloudResource, CloudResourceType, CloudSubscriptionId, AccountName, RemoteIP),
+    (BehaviorEntities | where TimeGenerated between (Start .. End) and ServiceSource == "Microsoft Sentinel"
+     | project BehaviorId, EntityType, EntityRole, CloudPlatform="Amazon Web Services", CloudResource="", CloudResourceType="", CloudSubscriptionId="", AccountName, RemoteIP)
+| summarize InvolvedEntities=make_set_if(strcat(EntityType, ":", coalesce(iff(isnotempty(CloudResource), CloudResource, ""), iff(isnotempty(AccountName), AccountName, ""), RemoteIP)), isnotempty(EntityType), 10),
+    AwsAccountIds=make_set_if(CloudSubscriptionId, isnotempty(CloudSubscriptionId), 5),
+    RemoteIps=make_set_if(RemoteIP, isnotempty(RemoteIP), 5)
+    by BehaviorId;
+AwsBehaviors
+| join kind=leftouter AwsEntities on BehaviorId
+| extend Enrich = parse_json(AdditionalFields)["ueba.enrichments"]
+| extend ServiceLayer = case(
+    ActionType has_any ("Vpc", "Gateway", "Route", "Network", "Mirror", "Subnet", "Peering", "FlowLogs", "RuleChange", "RemoteAccess"), "EC2 / VPC Network Layer",
+    ActionType has_any ("S3", "StorageLens", "ObjectLock"), "Amazon S3 Storage Layer",
+    ActionType has_any ("Secret", "Kms"), "Secrets Manager & KMS Layer",
+    ActionType has "EKS", "Amazon EKS Container Layer",
+    "AWS IAM, STS & Compute Layer"),
+    ExplainabilityBadges = strcat_delim(",",
+        iff(Insights has "FirstSeen", "FirstSeen", ""),
+        iff(Insights has "HighVolumeAnomaly", "HighVolumeAnomaly", ""),
+        iff(Insights has "UncommonValue", "UncommonValue", ""),
+        iff(Insights has "ThreatIntel", "ThreatIntel", ""))
+| project TimeGenerated, ServiceLayer, Title, ActionType, ExplainabilityBadges,
+    Categories, AttackTechniques, AccountUpn, AwsAccountIds, RemoteIps,
+    IPLocation=tostring(Enrich.IPLocation), ISP=tostring(Enrich.ISP),
+    ThreatIntelType=tostring(Enrich.ThreatIntelIndicatorType),
+    InvolvedEntities, Description, BehaviorId
+| order by isnotempty(ExplainabilityBadges) desc, TimeGenerated desc
+| take 5000

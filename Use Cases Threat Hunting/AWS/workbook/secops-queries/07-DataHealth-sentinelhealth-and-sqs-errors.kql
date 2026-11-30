@@ -1,0 +1,27 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: DataHealth | Panel: sentinelhealth-and-sqs-errors | Visualization: table | Mode: All
+// Security Question: Is a data gap caused by Sentinel CCF/S3 polling failures (OIDC role, KMS permission, SQS queue) rather than quiet AWS accounts?
+// Drill-Through: Inspect SentinelResourceName, Reasons, and SampleDescriptions to remediate IAM/SQS/KMS permissions.
+// Empty/No-Data Contract: Zero SentinelHealth AWS connector warnings or failures in the selected time range (verify SentinelHealth diagnostics are enabled).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, SentinelResourceType:string, SentinelResourceKind:string, SentinelResourceName:string, OperationName:string, Status:string, Reason:string, Description:string)[]),
+    (SentinelHealth | where TimeGenerated between (Start .. End) | project TimeGenerated, SentinelResourceType, SentinelResourceKind, SentinelResourceName, OperationName, Status, Reason, Description)
+| where SentinelResourceType == "DataConnector"
+| where SentinelResourceKind has_any ("AmazonWebServices", "AWS") or SentinelResourceName has_any ("AWS", "Amazon", "Route53", "WAF", "Firewall")
+| summarize Events=count(), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated),
+    Statuses=make_set(Status, 5), Reasons=make_set(Reason, 10), SampleDescriptions=make_set(Description, 5)
+    by SentinelResourceName, SentinelResourceKind, OperationName
+| order by LastSeen desc
+| take 5000

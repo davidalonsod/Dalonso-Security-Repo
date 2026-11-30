@@ -1,0 +1,33 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: Network | Panel: scans-and-rare-port-egress | Visualization: table | Mode: All
+// Security Question: Which internal ENIs/instances are scanning peers or transferring large volumes out over uncommon ports?
+// Drill-Through: Click a row to set SelectedIp and inspect Panel 5.4 Raw Flow Drill-Through below.
+// Empty/No-Data Contract: No scan bursts or rare-port high-byte egress matched thresholds in window.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, LogStatus:string, AccountId:string, Region:string, VpcId:string, InterfaceId:string, InstanceId:string, PktSrcAddr:string, SrcAddr:string, PktDstAddr:string, DstAddr:string, Action:string, Bytes:long, DstPort:int, PktDstAwsService:string)[]),
+    (AWSVPCFlow | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, LogStatus, AccountId, Region, VpcId, InterfaceId, InstanceId, PktSrcAddr, SrcAddr, PktDstAddr, DstAddr, Action, Bytes, DstPort, PktDstAwsService)
+| where LogStatus == "OK"
+| where (AccountFilter == "*" or AccountId == AccountFilter) and (RegionFilter == "*" or Region == RegionFilter)
+| extend SourceIp = iff(isnotempty(PktSrcAddr), PktSrcAddr, SrcAddr),
+    DestIp = iff(isnotempty(PktDstAddr), PktDstAddr, DstAddr)
+| where isnotnull(parse_ipv4(SourceIp)) and isnotnull(parse_ipv4(DestIp)) and ipv4_is_private(SourceIp)
+| summarize Flows=count(), Rejects=countif(Action == "REJECT"), TotalMB=round(sum(todouble(Bytes)) / 1048576.0, 2),
+    DistinctDstIps=dcount(DestIp), DistinctDstPorts=dcount(DstPort),
+    RareExternalPorts=make_set_if(DstPort, ipv4_is_private(DestIp) == false and isempty(PktDstAwsService) and DstPort !in (80, 443, 53, 123) and DstPort < 32768, 10)
+    by AccountId, Region, VpcId, InterfaceId, InstanceId, SourceIp
+| where (DistinctDstPorts >= 30 and Rejects >= 20) or (DistinctDstIps >= 40 and Rejects >= 25) or (TotalMB >= 50.0 and array_length(RareExternalPorts) > 0)
+| order by TotalMB desc, Rejects desc
+| take 5000

@@ -1,0 +1,42 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: S3Data | Panel: s3-exposure-and-policy-changes | Visualization: table | Mode: All
+// Security Question: Were any S3 buckets weakened via PublicAccessBlock changes, ACLs, Replication, or bucket policies?
+// Drill-Through: Click UserIdentityArn to set SelectedPrincipal and pivot into Tab 3 or Tab 10.
+// Empty/No-Data Contract: No S3 permission, public-access-block, or replication mutations occurred in window.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+let BucketCatalog = union isfuzzy=true
+    (datatable(SearchKey:string)[]),
+    (_GetWatchlist('AWS_SensitiveBuckets'))
+| where isnotempty(tostring(column_ifexists("SearchKey", "")))
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project SbAccount=tostring(column_ifexists("AWSAccountId", "")),
+    BucketLower=tolower(tostring(column_ifexists("BucketName", ""))),
+    DataClassification=tostring(column_ifexists("DataClassification", "")),
+    Workload=tostring(column_ifexists("Workload", ""));
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, EventSource:string, RecipientAccountId:string, AWSRegion:string, EventName:string, RequestParameters:string, UserIdentityArn:string, SourceIpAddress:string, ErrorCode:string)[]),
+    (AWSCloudTrail | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, EventSource, RecipientAccountId, AWSRegion, EventName, RequestParameters, UserIdentityArn, SourceIpAddress, ErrorCode)
+| where EventSource == "s3.amazonaws.com"
+| where (AccountFilter == "*" or RecipientAccountId == AccountFilter) and (RegionFilter == "*" or AWSRegion == RegionFilter)
+| where EventName in ("PutBucketPublicAccessBlock", "DeletePublicAccessBlock", "PutBucketPolicy", "DeleteBucketPolicy", "PutBucketAcl", "PutBucketReplication", "PutBucketLifecycleConfiguration")
+| extend BucketName = tostring(parse_json(RequestParameters).bucketName)
+| extend BucketLower = tolower(BucketName)
+| join kind=leftouter BucketCatalog on $left.RecipientAccountId == $right.SbAccount and BucketLower
+| project TimeGenerated, RecipientAccountId, AWSRegion, BucketName,
+    DataClassification=coalesce(iff(isnotempty(DataClassification), DataClassification, ""), "Unclassified"),
+    Workload=coalesce(iff(isnotempty(Workload), Workload, ""), "Unclassified"),
+    EventName, UserIdentityArn, SourceIpAddress, ErrorCode, RequestParameters
+| order by TimeGenerated desc
+| take 5000

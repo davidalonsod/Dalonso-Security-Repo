@@ -1,0 +1,45 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: UebaBehaviors | Panel: ueba-cloudtrail-guardduty-priority | Visualization: table | Mode: All
+// Security Question: Which AWS CloudTrail sign-ins or GuardDuty-flagged identities received high UEBA InvestigationPriority scores?
+// Drill-Through: Click Actor to populate SelectedPrincipal and inspect Tab 10 Cross-Cloud Entra/XDR Pivot.
+// Empty/No-Data Contract: No AWS records in BehaviorAnalytics in this window (verify AWS Cloud Trail and AWS Guard Duty are enabled in Sentinel -> UEBA).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, NativeTableName:string, EventSource:string, EventVendor:string, ActivityType:string, ActionType:string, InvestigationPriority:int, UserPrincipalName:string, ActorPrincipalName:string, UserName:string, ActorName:string, SourceIPAddress:string, SourceIPLocation:string, ActivityInsights:dynamic, UsersInsights:dynamic, SourceRecordId:string)[]),
+    (BehaviorAnalytics | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, NativeTableName, EventSource, EventVendor, ActivityType, ActionType, InvestigationPriority=toint(InvestigationPriority), UserPrincipalName, ActorPrincipalName, UserName, ActorName, SourceIPAddress, SourceIPLocation, ActivityInsights=todynamic(ActivityInsights), UsersInsights=todynamic(UsersInsights), SourceRecordId)
+| where NativeTableName in ("AWSCloudTrail", "AWSGuardDuty")
+    or EventSource has_any ("AWS", "CloudTrail", "GuardDuty")
+    or EventVendor has_any ("AWS", "Amazon")
+| extend AwsSource = case(
+    NativeTableName == "AWSGuardDuty" or EventSource has "GuardDuty", "AWS GuardDuty UEBA",
+    "AWS CloudTrail UEBA (ConsoleLogin)"),
+    Actor = coalesce(
+        iff(isnotempty(UserPrincipalName), UserPrincipalName, ""),
+        iff(isnotempty(ActorPrincipalName), ActorPrincipalName, ""),
+        iff(isnotempty(UserName), UserName, ""),
+        ActorName),
+    BlastRadius = tostring(UsersInsights.BlastRadius),
+    IsNewCountry = tostring(ActivityInsights.FirstTimeUserConnectedFromCountry),
+    UncommonForPeers = tostring(ActivityInsights.ActionUncommonlyPerformedAmongPeers),
+    PriorityLevel = case(
+        InvestigationPriority >= 7, "🔴 CRITICAL - Immediate Review",
+        InvestigationPriority >= 4, "🟠 HIGH - Elevated Deviation",
+        InvestigationPriority >= 1, "🟡 Medium - Baseline Deviation",
+        "🟢 Low - Routine")
+| project TimeGenerated, PriorityLevel, AwsSource, InvestigationPriority, Actor, ActivityType, ActionType,
+    SourceIPAddress, SourceIPLocation, IsNewCountry, UncommonForPeers, BlastRadius,
+    ActivityInsights, UsersInsights, SourceRecordId
+| order by InvestigationPriority desc, TimeGenerated desc
+| take 5000

@@ -1,0 +1,29 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: DataHealth | Panel: hourly-volume-anomaly-trend | Visualization: timechart | Mode: All
+// Security Question: Did any AWS log stream experience a sudden cliff, burst, or SQS backlog flush?
+// Drill-Through: Correlate sudden CloudTrail drops with P0-05 logging-evasion alerts.
+// Empty/No-Data Contract: No AWS source events in the selected window.
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, SourceTable:string)[]),
+    (AWSCloudTrail | where TimeGenerated between (Start .. End) | project TimeGenerated, SourceTable="AWSCloudTrail"),
+    (AWSGuardDuty | where TimeGenerated between (Start .. End) | project TimeGenerated, SourceTable="AWSGuardDuty"),
+    (AWSVPCFlow | where TimeGenerated between (Start .. End) | project TimeGenerated, SourceTable="AWSVPCFlow"),
+    (AWSRoute53Resolver | where TimeGenerated between (Start .. End) | project TimeGenerated, SourceTable="AWSRoute53Resolver"),
+    (AWSWAF | where TimeGenerated between (Start .. End) | project TimeGenerated, SourceTable="AWSWAF"),
+    (AWSNetworkFirewallAlert | where TimeGenerated between (Start .. End) | project TimeGenerated, SourceTable="AWSNetworkFirewallAlert")
+| where isnotempty(SourceTable) and (SourceFilter == "*" or SourceTable == SourceFilter)
+| summarize Events=count() by bin(TimeGenerated, 1h), SourceTable
+| order by TimeGenerated asc
+| take 5000

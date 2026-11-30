@@ -1,0 +1,29 @@
+// REVIEW ONLY workbook query: 💻 1.3 EC2-to-Defender Endpoint Mapping Health (`AWS_AssetIdentityMap`)
+let AccountFilter = trim(" ", base64_decode_tostring("{AwsAccount:base64}"));
+let UseAllAccounts = AccountFilter in ("", "*");
+union isfuzzy=true
+  (datatable(SearchKey:string)[]),
+  (_GetWatchlist('AWS_AssetIdentityMap'))
+| where isnotempty(tostring(column_ifexists("SearchKey", "")))
+| extend AWSAccountId=tostring(column_ifexists("AWSAccountId", "")),
+    AwsPrincipalArn=tostring(column_ifexists("AwsPrincipalArn", "")),
+    AwsAccessKeyId=tostring(column_ifexists("AwsAccessKeyId", "")),
+    AwsInstanceId=tostring(column_ifexists("AwsInstanceId", "")),
+    DeviceId=tostring(column_ifexists("DeviceId", "")),
+    XdrTenantId=tostring(column_ifexists("XdrTenantId", "")),
+    Verified=tostring(column_ifexists("Verified", "")),
+    MappingEvidence=tostring(column_ifexists("MappingEvidence", "")),
+    From=todatetime(column_ifexists("ValidFromUtc", "")),
+    To=todatetime(column_ifexists("ValidToUtc", ""))
+| where UseAllAccounts or AWSAccountId == AccountFilter
+| summarize Rows=count(), take_any(*) by AWSAccountId, AwsPrincipalArn, AwsAccessKeyId
+| extend State=case(
+    Rows != 1, "🟠 REVIEW: duplicate rows for same AWS account/ARN/key",
+    tolower(Verified) != "true" or isempty(MappingEvidence), "🔴 REJECT: Verified!=true or MappingEvidence empty",
+    isempty(DeviceId) or isempty(AwsInstanceId) or isempty(AwsAccessKeyId) or isnull(toguid(XdrTenantId)), "🔴 REJECT: missing DeviceId, AwsInstanceId, AwsAccessKeyId, or valid XdrTenantId GUID",
+    isnull(From) or isnull(To) or To < From, "🔴 REJECT: invalid ValidFromUtc/ValidToUtc interval",
+    To < now(), "🟡 EXPIRED: historical binding only",
+    From > now(), "🟡 FUTURE: validity window has not started yet",
+    "🟢 VALID: active & accepted by endpoint correlation rules (A03, A04, H03, H07)")
+| project State, AWSAccountId, AwsInstanceId, AwsPrincipalArn, AwsAccessKeyId, DeviceId, XdrTenantId, From, To, Rows
+| take 5000

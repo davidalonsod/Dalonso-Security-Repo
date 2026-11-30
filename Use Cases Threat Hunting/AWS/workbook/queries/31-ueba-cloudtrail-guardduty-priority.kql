@@ -1,0 +1,31 @@
+// REVIEW ONLY workbook query: 9.3 Classic UEBA High-Priority Events — AWS CloudTrail & AWS GuardDuty (`BehaviorAnalytics`)
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, NativeTableName:string, EventSource:string, EventVendor:string, ActivityType:string, ActionType:string, InvestigationPriority:int, UserPrincipalName:string, ActorPrincipalName:string, UserName:string, ActorName:string, SourceIPAddress:string, SourceIPLocation:string, ActivityInsights:dynamic, UsersInsights:dynamic, SourceRecordId:string)[]),
+    (BehaviorAnalytics | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, NativeTableName, EventSource, EventVendor, ActivityType, ActionType, InvestigationPriority=toint(InvestigationPriority), UserPrincipalName, ActorPrincipalName, UserName, ActorName, SourceIPAddress, SourceIPLocation, ActivityInsights=todynamic(ActivityInsights), UsersInsights=todynamic(UsersInsights), SourceRecordId)
+| where NativeTableName in ("AWSCloudTrail", "AWSGuardDuty")
+    or EventSource has_any ("AWS", "CloudTrail", "GuardDuty")
+    or EventVendor has_any ("AWS", "Amazon")
+| extend AwsSource = case(
+    NativeTableName == "AWSGuardDuty" or EventSource has "GuardDuty", "AWS GuardDuty UEBA",
+    "AWS CloudTrail UEBA (ConsoleLogin)"),
+    Actor = coalesce(
+        iff(isnotempty(UserPrincipalName), UserPrincipalName, ""),
+        iff(isnotempty(ActorPrincipalName), ActorPrincipalName, ""),
+        iff(isnotempty(UserName), UserName, ""),
+        ActorName),
+    BlastRadius = tostring(UsersInsights.BlastRadius),
+    IsNewCountry = tostring(ActivityInsights.FirstTimeUserConnectedFromCountry),
+    UncommonForPeers = tostring(ActivityInsights.ActionUncommonlyPerformedAmongPeers),
+    PriorityLevel = case(
+        InvestigationPriority >= 7, "🔴 CRITICAL - Immediate Review",
+        InvestigationPriority >= 4, "🟠 HIGH - Elevated Deviation",
+        InvestigationPriority >= 1, "🟡 Medium - Baseline Deviation",
+        "🟢 Low - Routine")
+| project TimeGenerated, PriorityLevel, AwsSource, InvestigationPriority, Actor, ActivityType, ActionType,
+    SourceIPAddress, SourceIPLocation, IsNewCountry, UncommonForPeers, BlastRadius,
+    ActivityInsights, UsersInsights, SourceRecordId
+| order by InvestigationPriority desc, TimeGenerated desc
+| take 5000

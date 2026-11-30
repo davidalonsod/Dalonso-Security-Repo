@@ -1,0 +1,83 @@
+// REVIEW ONLY workbook query: 5.1 H01 — Unified AWS CloudTrail & Microsoft Entra Actor Timeline
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let AccountFilter = trim(" ", base64_decode_tostring("{AwsAccount:base64}"));
+let UseAllAccounts = AccountFilter in ("", "*");
+let SeedKey = trim(" ", base64_decode_tostring("{AccessKeyId:base64}"));
+let SafeCloudTrail = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, AwsEventId:string, EventSource:string, EventName:string, AWSRegion:string,
+    RecipientAccountId:string, UserIdentityAccountId:string, UserIdentityType:string, UserIdentityArn:string,
+    UserIdentityAccessKeyId:string, SourceIpAddress:string, UserAgent:string,
+    ErrorCode:string, ErrorMessage:string, RequestParameters:string, ResponseElements:string, Resources:string,
+    ManagementEvent:bool, ReadOnly:bool, SessionMfaAuthenticated:string)[]),
+  (AWSCloudTrail
+   | where TimeGenerated between (Start .. End)
+   | project TimeGenerated, AwsEventId, EventSource, EventName, AWSRegion, RecipientAccountId,
+       UserIdentityAccountId, UserIdentityType, UserIdentityArn,
+       UserIdentityAccessKeyId, SourceIpAddress, UserAgent, ErrorCode, ErrorMessage,
+       RequestParameters, ResponseElements, Resources, ManagementEvent, ReadOnly, SessionMfaAuthenticated);
+let IdentityMap = union isfuzzy=true
+  (datatable(SearchKey:string)[]),
+  (_GetWatchlist('AWS_EntraIdentityMap'))
+| where isnotempty(tostring(column_ifexists("SearchKey", "")))
+| extend VerifiedVal = tolower(tostring(column_ifexists("Verified", ""))),
+    MappingEvidenceVal = tostring(column_ifexists("MappingEvidence", ""))
+| where VerifiedVal == "true" and isnotempty(MappingEvidenceVal)
+| project AwsAccessKeyId=tostring(column_ifexists("AwsAccessKeyId", "")),
+    AwsPrincipalArn=tostring(column_ifexists("AwsPrincipalArn", "")),
+    AWSAccountId=tostring(column_ifexists("AWSAccountId", "")),
+    EntraTenantId=tolower(tostring(column_ifexists("EntraTenantId", ""))),
+    EntraObjectId=tolower(tostring(column_ifexists("EntraObjectId", ""))),
+    IdentityType=tostring(column_ifexists("IdentityType", "")),
+    AppClientId=tolower(tostring(column_ifexists("AppClientId", ""))),
+    ValidFrom=todatetime(column_ifexists("ValidFromUtc", "")),
+    ValidTo=todatetime(column_ifexists("ValidToUtc", ""))
+| summarize MappingRows=count(), take_any(*) by AwsAccessKeyId, AwsPrincipalArn, AWSAccountId
+| where MappingRows == 1 and isnotempty(EntraTenantId) and isnotempty(EntraObjectId);
+let ScopedAws = SafeCloudTrail
+| where (UseAllAccounts or UserIdentityAccountId == AccountFilter or RecipientAccountId == AccountFilter)
+| where (isempty(SeedKey) or UserIdentityAccessKeyId == SeedKey)
+| where isnotempty(UserIdentityAccessKeyId) and isnotempty(UserIdentityArn)
+| project AwsTime=TimeGenerated, AwsEventId, EventSource, EventName, AWSRegion,
+    AWSAccountId=UserIdentityAccountId, RecipientAccountId, AwsAccessKeyId=UserIdentityAccessKeyId,
+    AwsPrincipalArn=UserIdentityArn, AwsIp=SourceIpAddress, ErrorCode
+| join kind=inner IdentityMap on AWSAccountId, AwsAccessKeyId, AwsPrincipalArn
+| where AwsTime between (ValidFrom .. ValidTo);
+let MappedIds = ScopedAws | distinct EntraTenantId, EntraObjectId;
+let EntraEvents = union isfuzzy=true
+  (datatable(EventTime:datetime, Plane:string, EntraTenantId:string, EntraObjectId:string, ActionOrApp:string, SourceIp:string, Result:string, Detail:string)[]),
+  (SigninLogs
+   | where TimeGenerated between (Start .. End)
+   | project EventTime=TimeGenerated, Plane="Entra:SigninLogs", EntraTenantId=tolower(AADTenantId),
+       EntraObjectId=tolower(UserId), ActionOrApp=AppDisplayName, SourceIp=IPAddress,
+       Result=ResultType, Detail=strcat("Risk=", RiskLevelDuringSignIn)),
+  (AADNonInteractiveUserSignInLogs
+   | where TimeGenerated between (Start .. End)
+   | project EventTime=TimeGenerated, Plane="Entra:NonInteractiveSignIn", EntraTenantId=tolower(AADTenantId),
+       EntraObjectId=tolower(UserId), ActionOrApp=AppDisplayName, SourceIp=IPAddress,
+       Result=ResultType, Detail=strcat("Risk=", RiskLevelDuringSignIn)),
+  (AADServicePrincipalSignInLogs
+   | where TimeGenerated between (Start .. End)
+   | project EventTime=TimeGenerated, Plane="Entra:ServicePrincipalSignIn", EntraTenantId=tolower(AADTenantId),
+       EntraObjectId=tolower(ServicePrincipalId), ActionOrApp=ServicePrincipalName, SourceIp=IPAddress,
+       Result=ResultType, Detail=strcat("AppId=", AppId)),
+  (AuditLogs
+   | where TimeGenerated between (Start .. End)
+   | extend ActorId=coalesce(
+       iff(isnotempty(tostring(parse_json(tostring(InitiatedBy.user)).id)), tolower(tostring(parse_json(tostring(InitiatedBy.user)).id)), ""),
+       tolower(tostring(parse_json(tostring(InitiatedBy.servicePrincipal)).id)))
+   | where isnotempty(ActorId)
+   | project EventTime=TimeGenerated, Plane="Entra:AuditLogs", EntraTenantId=tolower(AADTenantId),
+       EntraObjectId=ActorId, ActionOrApp=OperationName,
+       SourceIp=tostring(parse_json(tostring(InitiatedBy.user)).ipAddress),
+       Result=Result, Detail=Category)
+| join kind=inner MappedIds on EntraTenantId, EntraObjectId
+| project TimeGenerated=EventTime, Plane, EntraTenantId, EntraObjectId, AwsPrincipalArn="", AwsAccessKeyId="",
+    ActionOrApp, SourceIp, Result, Detail;
+let AwsTimeline = ScopedAws
+| project TimeGenerated=AwsTime, Plane=strcat("AWS:", EventSource), EntraTenantId, EntraObjectId,
+    AwsPrincipalArn, AwsAccessKeyId, ActionOrApp=EventName, SourceIp=AwsIp,
+    Result=iff(isempty(ErrorCode), "Success", ErrorCode), Detail=strcat("Acct=", RecipientAccountId, " Region=", AWSRegion);
+union AwsTimeline, EntraEvents
+| order by TimeGenerated desc
+| take 5000

@@ -1,0 +1,31 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: IdentityControlPlane | Panel: root-and-unauthenticated-mfa-actions | Visualization: table | Mode: All
+// Security Question: Did Root execute any interactive/API commands, or did a principal mutate IAM/logging without MFA?
+// Drill-Through: Click a row to populate SelectedPrincipal, then review Panel 3.3 or Tab 10 Entra/XDR Pivot.
+// Empty/No-Data Contract: Zero Root runtime events or non-MFA IAM/logging mutations observed (verify AWSCloudTrail status in Tab 2).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, RecipientAccountId:string, AWSRegion:string, UserIdentityInvokedBy:string, EventTypeName:string, SessionMfaAuthenticated:string, AdditionalEventData:string, UserIdentityArn:string, UserIdentityType:string, ReadOnly:bool, EventSource:string, EventName:string, SourceIpAddress:string, ErrorCode:string)[]),
+    (AWSCloudTrail | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, RecipientAccountId, AWSRegion, UserIdentityInvokedBy, EventTypeName, SessionMfaAuthenticated=tostring(SessionMfaAuthenticated), AdditionalEventData, UserIdentityArn, UserIdentityType, ReadOnly, EventSource, EventName, SourceIpAddress, ErrorCode)
+| where (AccountFilter == "*" or RecipientAccountId == AccountFilter) and (RegionFilter == "*" or AWSRegion == RegionFilter)
+| where isempty(UserIdentityInvokedBy) and EventTypeName != "AwsServiceEvent"
+| extend MfaOk = (tolower(SessionMfaAuthenticated) == "true" or tostring(parse_json(AdditionalEventData).MFAUsed) =~ "Yes"),
+    ActorArn = coalesce(iff(isnotempty(UserIdentityArn), UserIdentityArn, ""), "root")
+| where UserIdentityType =~ "Root" or (MfaOk == false and ReadOnly == false and EventSource in ("iam.amazonaws.com", "sts.amazonaws.com", "cloudtrail.amazonaws.com", "kms.amazonaws.com", "organizations.amazonaws.com"))
+| summarize FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated), Events=count(),
+    Operations=make_set(EventName, 20), SourceIps=make_set(SourceIpAddress, 10), Errors=make_set(ErrorCode, 5)
+    by RecipientAccountId, AWSRegion, UserIdentityType, ActorArn, MfaOk
+| order by UserIdentityType desc, Events desc
+| take 5000

@@ -1,0 +1,47 @@
+// REVIEW ONLY - AWS Security Operations Workbook Visual Query
+// Tab: Containers | Panel: eks-audit-high-risk-events | Visualization: table | Mode: All
+// Security Question: Did any non-controller user or service account exec into pods, launch privileged/hostPath containers, bind cluster-admin, or read secrets?
+// Drill-Through: Click Username to set SelectedPrincipal and correlate with IAM AssumeRole / GuardDuty below.
+// Empty/No-Data Contract: Zero EKS audit events found in AWSCloudWatch (confirm EKS control-plane audit logging to CloudWatch/S3 via discovery/D07).
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let OrgFilter = base64_decode_tostring("{Organization:base64}");
+let AccountFilter = base64_decode_tostring("{AwsAccount:base64}");
+let RegionFilter = base64_decode_tostring("{AwsRegion:base64}");
+let EnvFilter = base64_decode_tostring("{Environment:base64}");
+let WorkloadFilter = base64_decode_tostring("{Workload:base64}");
+let SeverityFilter = base64_decode_tostring("{Severity:base64}");
+let SourceFilter = base64_decode_tostring("{SourceTable:base64}");
+let SummaryPref = base64_decode_tostring("{SummaryMode:base64}");
+let SelectedPrincipalFilter = base64_decode_tostring("{SelectedPrincipal:base64}");
+let SelectedIpFilter = base64_decode_tostring("{SelectedIp:base64}");
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, Message:string)[]),
+    (AWSCloudWatch | where TimeGenerated between (Start .. End) | project TimeGenerated, Message)
+| where Message has '"kind":"Event"' and Message has "audit.k8s.io/"
+| extend Audit = parse_json(Message)
+| where tostring(Audit.stage) == "ResponseComplete"
+| extend Username = tostring(Audit.user.username),
+    Verb = tostring(Audit.verb),
+    Resource = tostring(Audit.objectRef.resource),
+    Subresource = tostring(Audit.objectRef.subresource),
+    Namespace = coalesce(iff(isnotempty(tostring(Audit.objectRef.namespace)), tostring(Audit.objectRef.namespace), ""), "cluster-scoped"),
+    ObjectName = tostring(Audit.objectRef.name),
+    SourceIp = tostring(Audit.sourceIPs[0]),
+    StatusCode = toint(Audit.responseStatus.code),
+    ClusterName = coalesce(
+        iff(isnotempty(tostring(Audit.annotations["arn.amazonaws.com/cluster-name"])), tostring(Audit.annotations["arn.amazonaws.com/cluster-name"]), ""),
+        iff(isnotempty(extract(@"/aws/eks/([^/]+)/cluster", 1, Message)), extract(@"/aws/eks/([^/]+)/cluster", 1, Message), ""),
+        "UnknownCluster"),
+    ReqText = tostring(Audit.requestObject)
+| where not(Username startswith "system:node:" or Username startswith "system:kube-" or Username in ("system:apiserver", "eks:addon-manager"))
+| where (Resource == "pods" and Subresource in ("exec", "attach", "portforward"))
+    or (Resource == "pods" and ReqText matches regex @"(?i)(""privileged""\s*:\s*true|""hostNetwork""\s*:\s*true|""hostPID""\s*:\s*true|""hostPath""\s*:)")
+    or (Resource in ("clusterrolebindings", "rolebindings") and Verb in ("create", "update", "patch"))
+    or (Resource == "secrets" and Verb in ("get", "list"))
+    or Username == "system:anonymous"
+| summarize Events=count(), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated),
+    Objects=make_set(ObjectName, 10), SourceIps=make_set(SourceIp, 5), StatusCodes=make_set(StatusCode, 5)
+    by ClusterName, Namespace, Username, Verb, Resource, Subresource
+| order by LastSeen desc
+| take 5000

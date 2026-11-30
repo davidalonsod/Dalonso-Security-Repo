@@ -1,0 +1,26 @@
+// REVIEW ONLY workbook query: 5.2 H02 — Entra Service Principal & Application Credential / Owner / Consent / Role Lifecycle
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let TenantFilter = tolower(trim(" ", base64_decode_tostring("{XdrTenantId:base64}")));
+let SpObjFilter = tolower(trim(" ", base64_decode_tostring("{ServicePrincipalObjectId:base64}")));
+let AppObjFilter = tolower(trim(" ", base64_decode_tostring("{ApplicationObjectId:base64}")));
+union isfuzzy=true
+  (datatable(TimeGenerated:datetime, AADTenantId:string, OperationName:string, Category:string, Result:string, InitiatedBy:dynamic, TargetResources:dynamic, CorrelationId:string)[]),
+  (AuditLogs
+   | where TimeGenerated between (Start .. End)
+   | project TimeGenerated, AADTenantId, OperationName, Category, Result, InitiatedBy=todynamic(InitiatedBy), TargetResources=todynamic(TargetResources), CorrelationId)
+| where isempty(TenantFilter) or tolower(AADTenantId) == TenantFilter
+| where Category in~ ("ApplicationManagement", "RoleManagement", "DirectoryManagement")
+    or OperationName has_any ("service principal", "application", "credential", "certificate", "secret", "owner", "consent", "role")
+| mv-expand Target = TargetResources
+| extend TargetId = tolower(tostring(Target.id)), TargetName = tostring(Target.displayName), TargetType = tostring(Target.type)
+| where (isempty(SpObjFilter) and isempty(AppObjFilter))
+    or TargetId == SpObjFilter or TargetId == AppObjFilter
+| extend ActorUpn = tostring(InitiatedBy.user.userPrincipalName),
+    ActorSp = tostring(InitiatedBy.servicePrincipal.displayName),
+    ActorIp = tostring(InitiatedBy.user.ipAddress),
+    ModifiedProps = tostring(Target.modifiedProperties)
+| extend Actor = coalesce(iff(isnotempty(ActorUpn), ActorUpn, ""), ActorSp, "System/Unknown")
+| project TimeGenerated, OperationName, Result, Actor, ActorIp, TargetType, TargetName, TargetId, ModifiedProps, CorrelationId
+| order by TimeGenerated desc
+| take 5000
