@@ -4,7 +4,7 @@
 
 This pack delivers an end-to-end **AWS + Microsoft Entra ID + Microsoft Defender XDR** detection, hunting, and security-operations visibility architecture for **Microsoft Sentinel**, engineered to avoid overlapping native Sentinel Content Hub rules and workbooks.
 
----
+Connecting AWS to Microsoft Sentinel Is Only Step One: Close the Detection Gap https://youtu.be/ztdQqf7Kx2g
 
 ## 1. What Is Included
 
