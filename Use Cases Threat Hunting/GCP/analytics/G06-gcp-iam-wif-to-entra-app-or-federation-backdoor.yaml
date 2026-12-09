@@ -1,0 +1,95 @@
+id: a101d006-84c1-4b21-9c01-1a7c4e000006
+name: GCP Cross-Cloud G06 - GCP IAM or WIF Persistence Paired with Entra App Credential/Federation Mutation
+description: |
+  REVIEW ONLY. Detects bidirectional cross-cloud identity persistence where the same verified actor
+  or external source IP modifies GCP IAM policies, Workload/Workforce Identity Pool providers, or
+  Service Account credentials AND adds Microsoft Entra application/service principal secrets,
+  certificates, or federation settings within 60 minutes.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: AzureActiveDirectory
+    dataTypes: [AuditLogs]
+queryFrequency: 15m
+queryPeriod: 2h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Persistence, PrivilegeEscalation, CredentialAccess]
+relevantTechniques: [T1098.001, T1556, T1078.004]
+query: |
+  // REVIEW ONLY. Exclude approved multi-cloud Terraform / IaC deployment pipelines via GCP_ApprovedAutomationPrincipals.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  let GcpIamPersistence = GCPAuditLogs
+  | where TimeGenerated > ago(2h) and tostring(Status.code) in ("", "0", "OK", "200")
+  | where ServiceName in ("iam.googleapis.com", "cloudresourcemanager.googleapis.com")
+      and MethodName has_any ("SetIamPolicy", "CreateWorkloadIdentityPoolProvider", "UpdateWorkloadIdentityPoolProvider", "CreateWorkforcePoolProvider", "CreateServiceAccountKey", "UploadServiceAccountKey")
+  | extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      CallerIp = tostring(RequestMetadata.callerIp)
+  | where isnotempty(ActorEmail) and ActorEmail !in (ApprovedAuto)
+  | project GcpTime=TimeGenerated, GcpIngest=ingestion_time(), GCPProjectId=ProjectId,
+      ActorEmail, CallerIp, GcpMethod=MethodName, GcpTarget=GCPResourceName;
+  let EntraCredPersistence = AuditLogs
+  | where TimeGenerated > ago(2h) and Result =~ "success"
+  | where OperationName has_any (
+      "Add service principal credentials",
+      "Update application - Certificates and secrets management",
+      "Add federated identity credential",
+      "Set federation settings on domain",
+      "Add owner to application")
+  | extend EntraActor = tolower(coalesce(tostring(InitiatedBy.user.userPrincipalName), tostring(InitiatedBy.app.displayName), "")),
+      EntraIp = tostring(InitiatedBy.user.ipAddress),
+      EntraTarget = tostring(TargetResources[0].displayName)
+  | where isnotempty(EntraActor) or isnotempty(EntraIp)
+  | project EntraTime=TimeGenerated, EntraIngest=ingestion_time(), EntraActor, EntraIp,
+      EntraOperation=OperationName, EntraTarget, CorrelationId;
+  let ByActor = GcpIamPersistence
+  | join kind=inner EntraCredPersistence on $left.ActorEmail == $right.EntraActor
+  | where abs(datetime_diff('minute', GcpTime, EntraTime)) <= 60
+  | extend MatchBasis = "SameFederatedActorEmail";
+  let ByIp = GcpIamPersistence
+  | where isnotempty(CallerIp) and CallerIp !in ("private", "gce-internal-ip")
+  | join kind=inner (EntraCredPersistence | where isnotempty(EntraIp)) on $left.CallerIp == $right.EntraIp
+  | where abs(datetime_diff('minute', GcpTime, EntraTime)) <= 60
+  | extend MatchBasis = "SameExternalSourceIp";
+  union ByActor, ByIp
+  | extend CorrelationIngest = max_of(GcpIngest, EntraIngest)
+  | where CorrelationIngest > ago(15m)
+  | summarize FirstEventTime=min(min_of(GcpTime, EntraTime)), GcpMethods=make_set(GcpMethod, 8),
+      GcpTargets=make_set(GcpTarget, 8), EntraOps=make_set(EntraOperation, 8), EntraTargets=make_set(EntraTarget, 8)
+      by GCPProjectId, ActorEmail, EntraActor, SourceIpAddress=coalesce(iff(isnotempty(CallerIp), CallerIp, ""), EntraIp), MatchBasis
+  | extend GcpMethodSummary=tostring(GcpMethods), GcpTargetSummary=tostring(GcpTargets),
+      EntraOpSummary=tostring(EntraOps), EntraTargetSummary=tostring(EntraTargets)
+  | project TimeGenerated=FirstEventTime, GCPProjectId, ActorEmail, EntraActor, SourceIpAddress,
+      MatchBasis, GcpMethodSummary, GcpTargetSummary, EntraOpSummary, EntraTargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  EntraActor: EntraActor
+  MatchBasis: MatchBasis
+  GcpMethods: GcpMethodSummary
+  GcpTargets: GcpTargetSummary
+  EntraOperations: EntraOpSummary
+  EntraTargets: EntraTargetSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

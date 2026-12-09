@@ -1,0 +1,74 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-03 - Compute Engine Project/Instance SSH Key, Startup Script or OSLogin Persistence
+description: |
+  REVIEW ONLY. Detects GCP Compute Engine persistence and lateral movement via project-wide
+  setCommonInstanceMetadata or instance-level setMetadata injecting ssh-keys, startup-script,
+  startup-script-url, windows-startup-script-ps1, disabling OSLogin (enable-oslogin=FALSE), or
+  enabling interactive serial console access.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Persistence, PrivilegeEscalation, Execution]
+relevantTechniques: [T1098.004, T1078.004, T1059]
+query: |
+  // REVIEW ONLY. Exclude approved configuration-management / Packer service accounts in GCP_ApprovedAutomationPrincipals.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  GCPAuditLogs
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where tostring(Status.code) in ("", "0", "OK", "200")
+  | where ServiceName == "compute.googleapis.com"
+      and MethodName has_any ("projects.setCommonInstanceMetadata", "instances.setMetadata", "instances.update")
+  | extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+      ReqStr = tostring(Request)
+  | where ActorEmail !in (ApprovedAuto)
+  | where ReqStr matches regex @"(?i)(ssh-keys|sshKeys|block-project-ssh-keys|startup-script|startup-script-url|sysprep-specialize-script|windows-startup-script|enable-oslogin|serial-port-enable)"
+  | extend PersistenceVector = case(
+      MethodName has "setCommonInstanceMetadata" and ReqStr has_any ("ssh-keys", "sshKeys"), "ProjectWideSshKeyBackdoor",
+      MethodName has "setCommonInstanceMetadata" and ReqStr has "startup-script", "ProjectWideStartupScriptExecution",
+      ReqStr matches regex @"(?i)enable-oslogin[^a-zA-Z0-9]+false", "OsLoginDisabledForSshKeyAbuse",
+      ReqStr matches regex @"(?i)serial-port-enable[^a-zA-Z0-9]+(true|1)", "InteractiveSerialPortEnabled",
+      ReqStr has "startup-script", "InstanceStartupScriptModified",
+      "InstanceSshMetadataModified")
+  | summarize FirstSeenUtc=min(TimeGenerated), Vectors=make_set(PersistenceVector, 6),
+      Targets=make_set(GCPResourceName, 10), Methods=make_set(MethodName, 4)
+      by GCPProjectId=ProjectId, ActorEmail, CallerIp, CallerUa
+  | extend VectorSummary = tostring(Vectors), TargetSummary = tostring(Targets), MethodSummary = tostring(Methods)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, ActorEmail, SourceIpAddress=CallerIp,
+      CallerUa, VectorSummary, MethodSummary, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  PersistenceVectors: VectorSummary
+  Methods: MethodSummary
+  TargetInstances: TargetSummary
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

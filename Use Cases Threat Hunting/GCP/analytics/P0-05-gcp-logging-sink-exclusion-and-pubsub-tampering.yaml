@@ -1,0 +1,79 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-05 - Cloud Logging Sink, Exclusion Filter & Sentinel Pub/Sub Export Tampering
+description: |
+  REVIEW ONLY. Native GCP Audit rules check auditConfigs exemptions and VPC Flow disablement, but
+  miss Cloud Logging router/sink evasion: detects DeleteSink, UpdateSink filter narrowing,
+  CreateExclusion / UpdateExclusion log dropping, Log Bucket deletion/retention shortening, or
+  tampering with Pub/Sub topics/subscriptions delivering GCP telemetry to Microsoft Sentinel.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [DefenseEvasion]
+relevantTechniques: [T1562.008]
+query: |
+  // REVIEW ONLY. Register your Sentinel Pub/Sub export sink, topic, and subscription in GCP_ProtectedLoggingAssets.
+  let ProtectedAssets = _GetWatchlist('GCP_ProtectedLoggingAssets')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("AssetIdentifier", "")));
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  GCPAuditLogs
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where tostring(Status.code) in ("", "0", "OK", "200")
+  | extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+      ReqText = tostring(Request),
+      ResLower = tolower(GCPResourceName)
+  | where ActorEmail !in (ApprovedAuto)
+  | extend IsProtectedSentinelAsset = ResLower has_any (ProtectedAssets)
+  | where (ServiceName == "logging.googleapis.com" and MethodName has_any ("DeleteSink", "UpdateSink", "CreateExclusion", "UpdateExclusion", "DeleteBucket", "UpdateBucket"))
+      or (ServiceName == "pubsub.googleapis.com" and MethodName has_any ("DeleteSubscription", "DeleteTopic", "ModifyPushConfig", "SetIamPolicy") and (IsProtectedSentinelAsset or ResLower has_any ("sentinel", "audit", "security", "siem")))
+  | extend EvasionType = case(
+      IsProtectedSentinelAsset, "ProtectedSentinelExportPipelineModified",
+      MethodName has "DeleteSink", "CloudLoggingSinkDeleted",
+      MethodName has_any ("CreateExclusion", "UpdateExclusion"), "CloudLoggingExclusionFilterInjected",
+      MethodName has "UpdateSink", "CloudLoggingSinkFilterModified",
+      ServiceName == "pubsub.googleapis.com", "SecurityPubSubPipelineModified",
+      "LogBucketRetentionOrLifecycleTampered")
+  | summarize FirstSeenUtc=min(TimeGenerated), EvasionTypes=make_set(EvasionType, 6),
+      Methods=make_set(MethodName, 6), Targets=make_set(GCPResourceName, 10), SampleRequest=take_any(ReqText)
+      by GCPProjectId=ProjectId, ActorEmail, CallerIp, CallerUa
+  | extend EvasionSummary=tostring(EvasionTypes), MethodSummary=tostring(Methods), TargetSummary=tostring(Targets)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, ActorEmail, SourceIpAddress=CallerIp,
+      CallerUa, EvasionSummary, MethodSummary, TargetSummary, SampleRequest
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  EvasionTypes: EvasionSummary
+  Methods: MethodSummary
+  AffectedAssets: TargetSummary
+  RequestDetails: SampleRequest
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

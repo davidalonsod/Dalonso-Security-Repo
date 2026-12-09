@@ -1,0 +1,83 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-01 - Organization/Folder Super-Admin, External Domain or Break-Glass IAM Grant
+description: |
+  REVIEW ONLY. Detects high-impact GCP SetIamPolicy mutations at the Organization, Folder, Billing
+  Account, or Production Project scope granting super-admin/owner roles, Workload Identity Federation
+  roles, or binding external/public principals outside approved GCP_BreakGlassWindows and
+  GCP_ApprovedAutomationPrincipals.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, PrivilegeEscalation, Persistence]
+relevantTechniques: [T1078.004, T1098.003]
+query: |
+  // REVIEW ONLY. Validate GCPAuditLogs SetIamPolicy policyDelta via D02 first.
+  let BreakGlass = _GetWatchlist('GCP_BreakGlassWindows')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project BgPrincipal=tolower(tostring(column_ifexists("PrincipalEmail", ""))),
+      WindowStart=todatetime(column_ifexists("WindowStartUtc", "")),
+      WindowEnd=todatetime(column_ifexists("WindowEndUtc", ""));
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  GCPAuditLogs
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where tostring(Status.code) in ("", "0", "OK", "200")
+  | where ServiceName in ("cloudresourcemanager.googleapis.com", "iam.googleapis.com", "cloudbilling.googleapis.com")
+      and MethodName has "SetIamPolicy"
+  | extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+      BindingDeltas = ServiceData.policyDelta.bindingDeltas
+  | where ActorEmail !in (ApprovedAuto)
+  | mv-expand Delta = BindingDeltas
+  | where tostring(Delta.action) == "ADD"
+  | extend AddedRole = tostring(Delta.role), AddedMember = tostring(Delta.member)
+  | extend EscalationReason = case(
+      GCPResourceName startswith "organizations/" or GCPResourceName startswith "folders/" or ServiceName == "cloudbilling.googleapis.com", "OrgFolderOrBillingScopeGrant",
+      AddedMember in ("allUsers", "allAuthenticatedUsers") or AddedMember endswith "@gmail.com", "PublicOrConsumerGmailGrant",
+      AddedRole in ("roles/owner", "roles/resourcemanager.organizationAdmin", "roles/iam.organizationRoleAdmin", "roles/iam.securityAdmin", "roles/billing.admin", "roles/iam.workloadIdentityPoolAdmin"), "CriticalAdminEquivalentGrant",
+      "")
+  | where isnotempty(EscalationReason)
+  | join kind=leftouter BreakGlass on $left.ActorEmail == $right.BgPrincipal
+  | where isnull(WindowStart) or not(TimeGenerated between (WindowStart .. WindowEnd))
+  | summarize FirstSeenUtc=min(TimeGenerated), RolesGranted=make_set(AddedRole, 10), MembersAdded=make_set(AddedMember, 10),
+      Reasons=make_set(EscalationReason, 5)
+      by GCPProjectId=ProjectId, GCPResourceName, ActorEmail, CallerIp, CallerUa
+  | extend RoleSummary = tostring(RolesGranted), MemberSummary = tostring(MembersAdded), ReasonSummary = tostring(Reasons)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, GCPResourceName, ActorEmail, SourceIpAddress=CallerIp,
+      CallerUa, ReasonSummary, RoleSummary, MemberSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  TargetResource: GCPResourceName
+  EscalationReasons: ReasonSummary
+  RolesGranted: RoleSummary
+  MembersAdded: MemberSummary
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

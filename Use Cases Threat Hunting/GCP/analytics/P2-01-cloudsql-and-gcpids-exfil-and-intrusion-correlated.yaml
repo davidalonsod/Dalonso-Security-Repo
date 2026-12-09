@@ -1,0 +1,87 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P2-01 - Cloud SQL Exposure/pgAudit Exfil & Cloud IDS High-Severity Intrusion Correlation
+description: |
+  REVIEW ONLY. Net-new detection covering GCPCloudSQL and GCPIDS (both have zero native Sentinel
+  Analytic Rules): detects (1) GCPCloudSQL / sqladmin.googleapis.com public 0.0.0.0/0 authorizedNetworks
+  patching, database export to Cloud Storage, pgAudit bulk COPY/role privilege escalation, or failed
+  login bursts; AND (2) GCPIDS CRITICAL/HIGH network intrusion alerts enriched with GCPVPCFlow byte
+  volume and recent GCPAuditLogs control-plane activity.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPCloudSQL
+    dataTypes: [GCPCloudSQL]
+  - connectorId: GCPIDSDataConnector
+    dataTypes: [GCPIDS]
+  - connectorId: GCPVPCFlowLogsDefinition
+    dataTypes: [GCPVPCFlow]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, CredentialAccess, Collection, Exfiltration, CommandAndControl]
+relevantTechniques: [T1190, T1110, T1530, T1071]
+query: |
+  // REVIEW ONLY. Validate GCPCloudSQL (D08) and GCPIDS (D05) schemas before enabling.
+  let CloudSqlRisks = GCPCloudSQL
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | extend ActorOrDbUser = tolower(coalesce(AuthInfoPrincipalEmail, RequestUser, "")),
+      CallerIp = coalesce(RequestMetadataCallerIP, ""),
+      ProtoStr = tostring(ProtoPayload)
+  | extend SqlRisk = case(
+      MethodName has "cloudsql.instances.export", "CloudSqlDatabaseExportToGcs",
+      MethodName has "cloudsql.instances.update" and ProtoStr has "0.0.0.0/0", "CloudSqlPublicAuthorizedNetworkOpened",
+      RequestCommand in~ ("COPY", "ALTER ROLE", "CREATE ROLE") or RequestStatement matches regex @"(?i)\b(COPY\s+.*\s+TO\s+PROGRAM|ALTER\s+USER\s+.*\s+WITH\s+SUPERUSER|pg_read_server_files)\b", "PgAuditPrivilegeOrCopyExfil",
+      TextPayload matches regex @"(?i)(FATAL:\s+password authentication failed|Access denied for user)", "CloudSqlEngineAuthFailure",
+      "")
+  | where isnotempty(SqlRisk)
+  | summarize FirstSeenUtc=min(TimeGenerated), HitCount=count(), Details=make_set(coalesce(RequestCommand, MethodName, "auth_fail"), 8)
+      by GCPProjectId=ResourceLabelsProjectId, TargetResource=GCPResourceName, ActorOrDbUser, CallerIp, SqlRisk
+  | where SqlRisk != "CloudSqlEngineAuthFailure" or HitCount >= 20
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, TargetResource, ActorName=ActorOrDbUser,
+      SourceIpAddress=CallerIp, FindingType=SqlRisk, HitCountStr=tostring(HitCount),
+      ContextSummary=tostring(Details);
+  let VpcBytesBySrc = GCPVPCFlow
+  | where TimeGenerated > ago(1h)
+  | summarize VpcBytes=sum(coalesce(tolong(BytesSent), 0)) by GCPProjectId=ProjectId, SrcIp;
+  let CloudIdsIntrusions = GCPIDS
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where toupper(AlertSeverity) in ("CRITICAL", "HIGH")
+  | join kind=leftouter VpcBytesBySrc on $left.ResourceLabelsProjectId == $right.GCPProjectId, $left.SourceIPAddress == $right.SrcIp
+  | summarize FirstSeenUtc=min(TimeGenerated), HitCount=count(), Threats=make_set(JsonPayloadName, 8),
+      CveList=make_set(CVEs, 8), MaxVpcBytes=max(coalesce(VpcBytes, 0))
+      by GCPProjectId=ResourceLabelsProjectId, TargetResource=Network, SourceIpAddress=SourceIPAddress, DestinationIPAddress
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, TargetResource, ActorName=strcat("Dest:", DestinationIPAddress),
+      SourceIpAddress, FindingType="CloudIdsCriticalHighIntrusion", HitCountStr=tostring(HitCount),
+      ContextSummary=strcat("Threats:", tostring(Threats), " CVEs:", tostring(CveList), " VpcBytes:", tostring(MaxVpcBytes));
+  union CloudSqlRisks, CloudIdsIntrusions
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: ActorName
+  - entityType: CloudApplication
+    fieldMappings:
+      - identifier: Name
+        columnName: TargetResource
+customDetails:
+  GCPProjectId: GCPProjectId
+  TargetResource: TargetResource
+  FindingType: FindingType
+  EventCount: HitCountStr
+  ContextSummary: ContextSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByCustomDetails: [GCPProjectId, FindingType, TargetResource]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

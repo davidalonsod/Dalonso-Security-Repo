@@ -1,0 +1,96 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-07a - Cloud Storage HMAC Key Persistence, Cross-Project Transfer & Sensitive Bucket Sweep
+description: |
+  REVIEW ONLY. Native GCP Storage rules only alert when allUsers/allAuthenticatedUsers make a bucket
+  public. This rule detects S3-compatible GCS HMAC credential creation (projects.hmacKeys.create),
+  Storage Transfer Service exfiltration job creation (storagetransfer.googleapis.com), retention
+  policy weakening, and high-volume storage.objects.get reads against sensitive buckets in
+  GCP_SensitiveAssets.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Persistence, Collection, Exfiltration, DefenseEvasion]
+relevantTechniques: [T1098, T1530, T1537]
+query: |
+  // REVIEW ONLY. Enable DATA_READ audit logs on storage.googleapis.com for object-level exfiltration visibility.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  let SensitiveBuckets = _GetWatchlist('GCP_SensitiveAssets')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("AssetCategory", "")) == "GCSBucket"
+  | project GCPProjectId=tostring(column_ifexists("GCPProjectId", "")),
+      BucketPattern=tolower(tostring(column_ifexists("AssetNamePattern", ""))),
+      ExpectedReadersRegex=tostring(column_ifexists("ExpectedReadersRegex", "")),
+      MaxObjects=tolong(column_ifexists("MaxObjectsOrRowsPer15m", ""));
+  let StorageAudit = GCPAuditLogs
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where tostring(Status.code) in ("", "0", "OK", "200")
+  | where ServiceName in ("storage.googleapis.com", "storagetransfer.googleapis.com")
+  | extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+      BucketName = tolower(coalesce(extract(@"buckets/([^/]+)", 1, GCPResourceName), GCPResourceName))
+  | where ActorEmail !in (ApprovedAuto);
+  let ControlPlaneExfilVectors = StorageAudit
+  | where MethodName has_any ("hmacKeys.create", "transferJobs.create", "transferJobs.update", "transferJobs.run", "storage.buckets.delete")
+      or (MethodName has "storage.buckets.update" and tostring(Request) has_any ("retentionPolicy", "softDeletePolicy"))
+  | summarize FirstSeenUtc=min(TimeGenerated), DistinctObjects=dcount(GCPResourceName), TotalEvents=count(),
+      Methods=make_set(MethodName, 6), Targets=make_set(GCPResourceName, 10)
+      by GCPProjectId=ProjectId, ActorEmail, CallerIp, CallerUa, BucketName
+  | extend DetectionSignal = "HmacKeyOrTransferJobOrRetentionTamper";
+  let ObjectSweep = StorageAudit
+  | where MethodName in ("storage.objects.get", "storage.objects.list", "storage.objects.copy", "storage.objects.rewrite")
+  | summarize FirstSeenUtc=min(TimeGenerated), DistinctObjects=dcount(GCPResourceName), TotalEvents=count(),
+      Methods=make_set(MethodName, 6), Targets=make_set(GCPResourceName, 10)
+      by GCPProjectId=ProjectId, ActorEmail, CallerIp, CallerUa, BucketName
+  | join kind=leftouter SensitiveBuckets on GCPProjectId
+  | extend IsSensitiveMatch = isnotempty(BucketPattern) and BucketName contains BucketPattern,
+      EffectiveThreshold = coalesce(MaxObjects, 100),
+      AllowedReadersClean = replace_string(replace_string(replace_string(replace_string(replace_string(tolower(ExpectedReadersRegex), "\\", ""), "^", ""), "$", ""), "(", ""), ")", "")
+  | mv-apply AllowedTok = split(AllowedReadersClean, "|") to typeof(string) on (
+      extend TokClean = trim(" .*", AllowedTok)
+      | summarize IsAllowedReader = countif(isnotempty(TokClean) and ActorEmail contains TokClean) > 0
+  )
+  | where DistinctObjects >= EffectiveThreshold
+      or (IsSensitiveMatch and isnotempty(ExpectedReadersRegex) and not(IsAllowedReader))
+  | extend DetectionSignal = iff(IsSensitiveMatch, "SensitiveBucketUnauthorizedOrBulkRead", "HighVolumeGcsObjectSweep");
+  union ControlPlaneExfilVectors, ObjectSweep
+  | extend DistinctObjectsStr=tostring(DistinctObjects), TotalEventsStr=tostring(TotalEvents),
+      MethodSummary=tostring(Methods), TargetSummary=tostring(Targets)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, BucketName, ActorEmail, SourceIpAddress=CallerIp,
+      CallerUa, DetectionSignal, DistinctObjectsStr, TotalEventsStr, MethodSummary, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  BucketName: BucketName
+  DetectionSignal: DetectionSignal
+  DistinctObjects: DistinctObjectsStr
+  TotalEvents: TotalEventsStr
+  Methods: MethodSummary
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId, BucketName]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

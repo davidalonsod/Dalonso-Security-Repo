@@ -1,0 +1,88 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P1-01a - Cloud DNS Subdomain Tunneling, TXT Exfiltration & High-NXDOMAIN DGA
+description: |
+  REVIEW ONLY. Uses native GCPDNS v2 schema to detect DNS tunneling and Domain Generation Algorithm
+  (DGA) activity from Compute Engine VMs or GKE nodes while avoiding single-query false positives:
+  requires >= 40 queries in 15m from one SourceIP/VM with either >= 20 long base32/hex labels
+  (>= 32 chars), >= 25 TXT/NULL queries with >= 30 distinct subdomains under one parent domain, or
+  NXDOMAIN ratio >= 0.65 across >= 35 unique domains.
+severity: Medium
+requiredDataConnectors:
+  - connectorId: GCPDNSDataConnector
+    dataTypes: [GCPDNS]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [CommandAndControl, Exfiltration]
+relevantTechniques: [T1071.004, T1568.002, T1048]
+query: |
+  // REVIEW ONLY. Populate GCP_TrustedDomainsAndScanners with internal service-discovery, CDN, and EDR domains.
+  let TrustedDomains = _GetWatchlist('GCP_TrustedDomainsAndScanners')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("PatternType", "")) == "ParentDomain"
+  | project tolower(tostring(column_ifexists("IndicatorValue", "")));
+  GCPDNS
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where isnotempty(QueryName) and isnotempty(SourceIP)
+  | extend CleanQname = trim_end(@"\.", tolower(QueryName))
+  | extend Labels = split(CleanQname, ".")
+  | extend LabelCount = array_length(Labels)
+  | where LabelCount >= 2
+  | extend ParentDomain = strcat(tostring(Labels[LabelCount - 2]), ".", tostring(Labels[LabelCount - 1])),
+      LeftLabel = tostring(Labels[0]),
+      LeftLen = strlen(tostring(Labels[0])),
+      GCPProjectId = coalesce(VmProjectId, ResourceLabelsProjectId, "UnknownProject")
+  | where ParentDomain !in (TrustedDomains)
+      and not(ParentDomain in ("googleapis.com", "google.com", "gvt1.com", "gstatic.com", "ubuntu.com", "debian.org", "docker.io", "k8s.io", "internal"))
+  | summarize FirstQueryUtc=min(TimeGenerated), TotalQueries=count(), DistinctSubdomains=dcount(CleanQname),
+      NxDomainCount=countif(ResponseCode =~ "NXDOMAIN"), LongLabels=countif(LeftLen >= 32),
+      TxtNullCount=countif(QueryType in~ ("TXT", "NULL")), MaxLabelLen=max(LeftLen),
+      SampleQueries=make_set(CleanQname, 8)
+      by GCPProjectId, SourceNetwork, SourceIP, VmInstanceName, VmZoneName, ParentDomain
+  | extend NxRatio = round(todouble(NxDomainCount) / todouble(TotalQueries), 2)
+  | where TotalQueries >= 40 and (
+      (LongLabels >= 20 and DistinctSubdomains >= 25)
+      or (TxtNullCount >= 25 and DistinctSubdomains >= 30)
+      or (NxRatio >= 0.65 and DistinctSubdomains >= 35))
+  | extend DnsPattern = case(
+      LongLabels >= 20, "LongEncodedLabelDnsTunneling",
+      TxtNullCount >= 25, "HighVolumeTxtOrNullDnsChannel",
+      "HighNxDomainDgaSweep"),
+      TotalQueriesStr=tostring(TotalQueries), SubdomainsStr=tostring(DistinctSubdomains),
+      NxRatioStr=tostring(NxRatio), SampleSummary=tostring(SampleQueries)
+  | project TimeGenerated=FirstQueryUtc, GCPProjectId, SourceNetwork, SourceIpAddress=SourceIP,
+      VmInstanceName=coalesce(VmInstanceName, "UnattributedHost"), ParentDomain, DnsPattern,
+      TotalQueriesStr, SubdomainsStr, NxRatioStr, SampleSummary
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: VmInstanceName
+  - entityType: DNS
+    fieldMappings:
+      - identifier: DomainName
+        columnName: ParentDomain
+customDetails:
+  GCPProjectId: GCPProjectId
+  SourceNetwork: SourceNetwork
+  DnsPattern: DnsPattern
+  TotalQueries: TotalQueriesStr
+  DistinctSubdomains: SubdomainsStr
+  NxDomainRatio: NxRatioStr
+  SampleQueries: SampleSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [IP, DNS]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

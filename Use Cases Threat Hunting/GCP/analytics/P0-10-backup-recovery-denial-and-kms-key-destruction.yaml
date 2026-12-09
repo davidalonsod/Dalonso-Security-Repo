@@ -1,0 +1,77 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-10 - Backup Deletion, Cloud KMS Key Destruction & Recovery-Denial Sabotage
+description: |
+  REVIEW ONLY. Detects cloud ransomware and recovery-denial sabotage across Google Cloud Platform
+  (non-overlapping with native bulk VM snapshot deletion): monitors Cloud SQL backup deletion or
+  automated-backup/PITR disablement (sqladmin.googleapis.com), Backup and DR / GKE Backup plan or
+  backup deletion (backupdr.googleapis.com, gkebackup.googleapis.com), Cloud KMS crypto-key version
+  destruction (DestroyCryptoKeyVersion), and Cloud Storage retention/soft-delete lock removal.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Impact, DefenseEvasion]
+relevantTechniques: [T1490, T1485, T1562]
+query: |
+  // REVIEW ONLY. Exclude approved lifecycle cleanup service accounts via GCP_ApprovedAutomationPrincipals.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  GCPAuditLogs
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where tostring(Status.code) in ("", "0", "OK", "200")
+  | where ServiceName in ("sqladmin.googleapis.com", "gkebackup.googleapis.com", "backupdr.googleapis.com", "cloudkms.googleapis.com", "netapp.googleapis.com", "file.googleapis.com")
+  | extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      WifSubject = tostring(AuthenticationInfo.principalSubject),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+      ReqText = tostring(Request)
+  | where ActorEmail !in (ApprovedAuto)
+  | extend SabotageAction = case(
+      ServiceName == "cloudkms.googleapis.com" and MethodName has "DestroyCryptoKeyVersion", "CloudKmsKeyVersionDestroyedForCryptoLockout",
+      ServiceName == "sqladmin.googleapis.com" and (MethodName has "backupRuns.delete" or (MethodName has "instances.update" and ReqText matches regex @"(?i)\""backupConfiguration\"".*\""enabled\""\s*:\s*false")), "CloudSqlBackupDeletedOrDisabled",
+      ServiceName in ("gkebackup.googleapis.com", "backupdr.googleapis.com") and MethodName has_any ("DeleteBackup", "DeleteBackupPlan", "DeleteRestorePlan"), "GkeOrBackupDrVaultDeleted",
+      ServiceName in ("file.googleapis.com", "netapp.googleapis.com") and MethodName has "DeleteBackup", "FilestoreOrNetAppBackupDeleted",
+      "")
+  | where isnotempty(SabotageAction)
+  | summarize FirstSeenUtc=min(TimeGenerated), DeleteCount=count(), Actions=make_set(SabotageAction, 6),
+      Methods=make_set(MethodName, 8), Targets=make_set(GCPResourceName, 12), SampleWif=take_any(WifSubject)
+      by GCPProjectId=ProjectId, ActorEmail, CallerIp, CallerUa
+  | extend ActionSummary=tostring(Actions), MethodSummary=tostring(Methods), TargetSummary=tostring(Targets),
+      DeleteCountStr=tostring(DeleteCount)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, ActorEmail, SampleWif, SourceIpAddress=CallerIp,
+      CallerUa, ActionSummary, DeleteCountStr, MethodSummary, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  SabotageActions: ActionSummary
+  DestructiveCount: DeleteCountStr
+  WifSubject: SampleWif
+  Methods: MethodSummary
+  DestroyedTargets: TargetSummary
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

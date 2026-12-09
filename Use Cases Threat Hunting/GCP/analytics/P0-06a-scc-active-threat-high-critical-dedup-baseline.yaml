@@ -1,0 +1,88 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-06a - Security Command Center Active High/Critical Threat Prioritization (Single-Source)
+description: |
+  REVIEW ONLY. Native SCC rules in Sentinel only cover static posture misconfigurations (OPEN_FIREWALL,
+  API_KEY_EXISTS, DNSSEC). This low-latency single-source rule prioritizes ACTIVE High/Critical
+  GoogleCloudSCC runtime THREAT findings (Event Threat Detection, Container Threat Detection, VM
+  Threat Detection), deduplicates by FindingName, suppresses muted findings, and enriches with
+  GCP_CriticalAssets criticality.
+severity: High
+requiredDataConnectors:
+  - connectorId: GoogleSCCDefinition
+    dataTypes: [GoogleCloudSCC]
+queryFrequency: 5m
+queryPeriod: 30m
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, Execution, CredentialAccess, Collection, Exfiltration, Impact]
+relevantTechniques: [T1078, T1530, T1496, T1609]
+query: |
+  // REVIEW ONLY. Validate GoogleCloudSCC FindingClass and Category values via D04 first.
+  let CriticalAssets = _GetWatchlist('GCP_CriticalAssets')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project ResourceKey=tolower(tostring(column_ifexists("ResourceIdOrName", ""))),
+      AssetCriticality=tostring(column_ifexists("Criticality", "")),
+      Workload=tostring(column_ifexists("Workload", ""));
+  GoogleCloudSCC
+  | where TimeGenerated > ago(30m)
+  | extend FindingJson = parse_json(Findings), SourceProps = parse_json(SourceProperties)
+  | extend FindingName = tostring(FindingJson.name)
+  | where isnotempty(FindingName)
+  | summarize arg_max(TimeGenerated, *) by FindingName
+  | where ingestion_time() > ago(5m)
+  | extend State = tostring(FindingJson.state),
+      MuteState = tostring(FindingJson.mute),
+      SccSeverity = toupper(tostring(FindingJson.severity)),
+      FindingClass = toupper(coalesce(tostring(FindingJson.findingClass), "THREAT")),
+      Category = tostring(FindingJson.category),
+      ResourceName = tostring(FindingJson.resourceName),
+      GCPProjectId = coalesce(extract(@"projects/([^/]+)", 1, tostring(FindingJson.resourceName)), "UnknownProject"),
+      ActorEmail = tolower(coalesce(tostring(FindingJson.access.principalEmail), tostring(SourceProps.principalEmail), "")),
+      CallerIp = coalesce(tostring(FindingJson.access.callerIp), tostring(FindingJson.connections[0].sourceIp), ""),
+      ExposureScore = todouble(FindingJson.attackExposure.score),
+      ExternalUri = tostring(FindingJson.externalUri),
+      Description = tostring(FindingJson.description)
+  | where State == "ACTIVE" and MuteState != "MUTED"
+  | where SccSeverity in ("CRITICAL", "HIGH")
+  | where FindingClass == "THREAT" or Category has_any ("Persistence:", "Execution:", "Exfiltration:", "Privilege Escalation:", "Credential Access:", "Defense Evasion:", "Cryptomining:", "Malware:", "Initial Access:")
+  | where Category !in ("OPEN_FIREWALL", "API_KEY_EXISTS", "API_KEY_APIS_UNRESTRICTED", "DNSSEC_DISABLED", "LOGGING_DISABLED")
+  | extend ResourceKey = tolower(ResourceName), ExposureStr = tostring(coalesce(ExposureScore, 0.0))
+  | join kind=leftouter CriticalAssets on ResourceKey
+  | project TimeGenerated, FindingName, SccSeverity, FindingClass, Category, GCPProjectId,
+      ResourceName, ActorEmail, SourceIpAddress=CallerIp, ExposureStr,
+      AssetCriticality=coalesce(AssetCriticality, "Standard"), Workload=coalesce(Workload, "Unmapped"),
+      ExternalUri, Description
+entityMappings:
+  - entityType: CloudApplication
+    fieldMappings:
+      - identifier: Name
+        columnName: ResourceName
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  FindingId: FindingName
+  SccSeverity: SccSeverity
+  Category: Category
+  ExposureScore: ExposureStr
+  AssetCriticality: AssetCriticality
+  Workload: Workload
+  ExternalUri: ExternalUri
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT12H
+    matchingMethod: Selected
+    groupByCustomDetails: [FindingId, GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

@@ -1,0 +1,88 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P1-04 - GKE Audit Pod Exec, Privileged/HostPath Workload & Cluster-Admin Escalation
+description: |
+  REVIEW ONLY. Net-new Google Kubernetes Engine (GKEAudit) detection (native Sentinel ships zero
+  GKEAudit Analytic Rules): normalizes both ProtoPayload and JsonPayload Kubernetes audit formats to
+  detect interactive pods/exec, pods/attach, pods/portforward, cluster-admin ClusterRoleBinding
+  grants, privileged/hostNetwork/hostPID/hostPath pod creation, bulk Kubernetes secret reads by
+  non-system principals, and system:anonymous access.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPKubernetesEngineLogsDefinition
+    dataTypes: [GKEAudit]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Execution, PrivilegeEscalation, CredentialAccess]
+relevantTechniques: [T1609, T1610, T1552.007, T1078]
+query: |
+  // REVIEW ONLY. Exclude approved GitOps controllers (ArgoCD, Flux, Helm service accounts) in GCP_ApprovedAutomationPrincipals.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  GKEAudit
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | extend GCPProjectId = coalesce(tostring(Labels["project_id"]), extract(@"projects/([^/]+)/", 1, logName), "UnknownProject"),
+      ClusterName = coalesce(tostring(Labels["cluster_name"]), extract(@"clusters/([^/]+)", 1, tostring(ProtoPayload.resourceName)), "UnknownCluster"),
+      MethodOrVerb = tolower(coalesce(tostring(ProtoPayload.methodName), tostring(JsonPayload.verb), "")),
+      ResourcePath = tolower(coalesce(tostring(ProtoPayload.resourceName), tostring(JsonPayload.objectRef.resource), "")),
+      Subresource = tolower(tostring(JsonPayload.objectRef.subresource)),
+      Namespace = coalesce(tostring(JsonPayload.objectRef.namespace), extract(@"namespaces/([^/]+)", 1, tostring(ProtoPayload.resourceName)), "cluster-scoped"),
+      ActorEmail = tolower(coalesce(tostring(ProtoPayload.authenticationInfo.principalEmail), tostring(JsonPayload.user.username), "")),
+      CallerIp = coalesce(tostring(ProtoPayload.requestMetadata.callerIp), tostring(JsonPayload.sourceIPs[0]), ""),
+      CallerUa = coalesce(tostring(ProtoPayload.requestMetadata.callerSuppliedUserAgent), tostring(JsonPayload.userAgent), ""),
+      ReqText = coalesce(tostring(ProtoPayload.request), tostring(JsonPayload.requestObject), ""),
+      StatusCode = coalesce(tostring(ProtoPayload.status.code), tostring(JsonPayload.responseStatus.code), "0")
+  | where StatusCode in ("0", "200", "201", "101", "")
+  | where not(ActorEmail startswith "system:" and ActorEmail != "system:anonymous")
+  | where ActorEmail !in (ApprovedAuto)
+  | extend GkeRiskType = case(
+      ActorEmail == "system:anonymous", "AnonymousK8sApiAccess",
+      Subresource in ("exec", "attach", "portforward") or MethodOrVerb has_any (".pods.exec", ".pods.attach", ".pods.portforward"), "InteractivePodExecOrPortForward",
+      ResourcePath has "certificatesigningrequests" and MethodOrVerb has_any ("create", "update", "patch", "approval") and not(ActorEmail startswith "system:node:"), "K8sClientCertificateSigningRequestAbuse",
+      (ResourcePath has "clusterrolebindings" or ResourcePath has "rolebindings") and MethodOrVerb has_any ("create", "update", "patch") and ReqText has_any ("cluster-admin", "system:masters"), "ClusterAdminRoleBindingCreated",
+      (ResourcePath has "pods" or ResourcePath has "deployments" or ResourcePath has "daemonsets") and MethodOrVerb has_any ("create", "update", "patch") and ReqText matches regex @"(?i)(\""privileged\""\s*:\s*true|\""hostNetwork\""\s*:\s*true|\""hostPID\""\s*:\s*true|\""hostPath\"")", "PrivilegedOrHostNamespacePodDeployed",
+      ResourcePath has "secrets" and MethodOrVerb has_any ("get", "list", "watch") and Namespace == "kube-system", "KubeSystemSecretsReadByNonSystemPrincipal",
+      "")
+  | where isnotempty(GkeRiskType)
+  | summarize FirstSeenUtc=min(TimeGenerated), EventCount=count(), RiskTypes=make_set(GkeRiskType, 6),
+      Targets=make_set(ResourcePath, 10)
+      by GCPProjectId, ClusterName, Namespace, ActorEmail, CallerIp, CallerUa
+  | extend RiskSummary=tostring(RiskTypes), TargetSummary=tostring(Targets), EventCountStr=tostring(EventCount)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, ClusterName, Namespace, ActorEmail,
+      SourceIpAddress=CallerIp, CallerUa, RiskSummary, EventCountStr, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: CloudApplication
+    fieldMappings:
+      - identifier: Name
+        columnName: ClusterName
+customDetails:
+  GCPProjectId: GCPProjectId
+  ClusterName: ClusterName
+  Namespace: Namespace
+  GkeRiskTypes: RiskSummary
+  EventCount: EventCountStr
+  TargetResources: TargetSummary
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId, ClusterName]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

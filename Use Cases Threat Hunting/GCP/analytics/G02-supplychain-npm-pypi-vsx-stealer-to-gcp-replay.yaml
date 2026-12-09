@@ -1,0 +1,105 @@
+id: a101d002-84c1-4b21-9c01-1a7c4e000002
+name: GCP Cross-Cloud G02 - Supply-Chain Endpoint Credential Theft (PyPI/npm/VSX) to GCP API Replay
+description: |
+  REVIEW ONLY. Inspired by LiteLLM Python .pth startup hooks, npm Miasma / AsyncAPI / TeamPCP /
+  Shai-Hulud preinstall stealers, and malicious Claude Code-branded VS Code extensions: detects
+  Defender for Endpoint file/process activity touching Python startup hooks (.pth, sitecustomize.py)
+  or non-gcloud processes accessing gcloud Application Default Credentials (application_default_credentials.json,
+  credentials.db, access_tokens.db, google_compute_engine SSH keys), correlated within 4 hours with
+  GCPAuditLogs or GCPIAM API calls from an external non-endpoint IP for the mapped developer or SA.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: MicrosoftThreatProtection
+    dataTypes: [DeviceFileEvents, DeviceProcessEvents, DeviceInfo]
+queryFrequency: 15m
+queryPeriod: 4h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Persistence, CredentialAccess, DefenseEvasion]
+relevantTechniques: [T1546.018, T1552.001, T1078.004]
+query: |
+  // REVIEW ONLY. Populate GCP_AssetIdentityMap or GCP_EntraIdentityMap for high-confidence developer/SA attribution.
+  let AssetMap = _GetWatchlist('GCP_AssetIdentityMap')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project DeviceNameNorm=tolower(tostring(column_ifexists("DeviceName", ""))),
+      MappedGcpPrincipal=tolower(tostring(column_ifexists("GcpPrincipalEmail", "")));
+  let EndpointHostIps = DeviceInfo
+  | where Timestamp > ago(4h) and isnotempty(PublicIP)
+  | summarize HostIps=make_set(PublicIP, 10) by DeviceId, DeviceNameNorm=tolower(DeviceName);
+  let EndpointSuspectSignals = union
+      (DeviceFileEvents
+      | where Timestamp > ago(4h)
+      | where (FolderPath has_any ("site-packages", "dist-packages") and (FileName endswith ".pth" or FileName in~ ("sitecustomize.py", "usercustomize.py")))
+          or (FileName in~ ("application_default_credentials.json", "credentials.db", "access_tokens.db", "google_compute_engine")
+              and not(InitiatingProcessFileName in~ ("python.exe", "python3", "gcloud", "gcloud.cmd", "bq", "gsutil")))
+      | project EndpointTime=Timestamp, EndpointIngest=ingestion_time(), DeviceId, DeviceNameNorm=tolower(DeviceName),
+          EndpointActorUpn=tolower(InitiatingProcessAccountUpn), ProcName=InitiatingProcessFileName,
+          Artifact=strcat(FolderPath, "/", FileName), SignalKind="StartupHookOrGcloudCredFileTouch"),
+      (DeviceProcessEvents
+      | where Timestamp > ago(4h)
+      | where ProcessCommandLine has_any ("application_default_credentials.json", "gcloud auth print-access-token", "gcloud auth application-default print-access-token", ".config/gcloud/credentials.db")
+          and InitiatingProcessFileName in~ ("node.exe", "node", "npm", "npm.cmd", "Code.exe", "code", "Cursor.exe", "curl", "curl.exe", "powershell.exe", "pwsh", "bash", "sh")
+      | project EndpointTime=Timestamp, EndpointIngest=ingestion_time(), DeviceId, DeviceNameNorm=tolower(DeviceName),
+          EndpointActorUpn=tolower(InitiatingProcessAccountUpn), ProcName=InitiatingProcessFileName,
+          Artifact=ProcessCommandLine, SignalKind="IdeOrPackageRunnerGcloudTokenHarvest")
+  | join kind=leftouter AssetMap on DeviceNameNorm
+  | join kind=leftouter EndpointHostIps on DeviceId, DeviceNameNorm
+  | extend CandidatePrincipal = coalesce(iff(isnotempty(MappedGcpPrincipal), MappedGcpPrincipal, ""), EndpointActorUpn);
+  let GcpCalls = GCPAuditLogs
+  | where TimeGenerated > ago(4h)
+  | where tostring(Status.code) in ("", "0", "OK", "200") and isnotempty(InsertId)
+  | where ServiceName in ("secretmanager.googleapis.com", "storage.googleapis.com", "bigquery.googleapis.com", "iam.googleapis.com", "iamcredentials.googleapis.com", "compute.googleapis.com", "aiplatform.googleapis.com")
+  | extend GcpPrincipal = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent)
+  | where isnotempty(GcpPrincipal) and isnotempty(CallerIp) and CallerIp !in ("private", "gce-internal-ip")
+  | project GcpTime=TimeGenerated, GcpIngest=ingestion_time(), InsertId, GCPProjectId=ProjectId,
+      ServiceName, MethodName, GCPResourceName, GcpPrincipal, CallerIp, CallerUa;
+  EndpointSuspectSignals
+  | where isnotempty(CandidatePrincipal)
+  | join kind=inner GcpCalls on $left.CandidatePrincipal == $right.GcpPrincipal
+  | where GcpTime between (EndpointTime .. (EndpointTime + 4h))
+  | where isempty(HostIps) or not(set_has_element(HostIps, CallerIp))
+  | extend CorrelationIngest = max_of(EndpointIngest, GcpIngest)
+  | where CorrelationIngest > ago(15m)
+  | summarize FirstGcpTime=min(GcpTime), Methods=make_set(MethodName, 8), Resources=make_set(GCPResourceName, 8),
+      ArtifactSample=take_any(Artifact), CallerUa=take_any(CallerUa)
+      by DeviceId, DeviceName=DeviceNameNorm, EndpointActorUpn, GcpPrincipal, GCPProjectId, CallerIp, SignalKind, ProcName
+  | extend MethodSummary = tostring(Methods), ResourceSummary = tostring(Resources)
+  | project TimeGenerated=FirstGcpTime, DeviceId, DeviceName, EndpointActorUpn, GcpPrincipal,
+      GCPProjectId, SourceIpAddress=CallerIp, SignalKind, ProcName, ArtifactSample, CallerUa, MethodSummary, ResourceSummary
+entityMappings:
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: DeviceName
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: GcpPrincipal
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  SignalKind: SignalKind
+  InitiatingProc: ProcName
+  ArtifactSample: ArtifactSample
+  CallerUserAgent: CallerUa
+  Methods: MethodSummary
+  Resources: ResourceSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByEntities: [Host, Account]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

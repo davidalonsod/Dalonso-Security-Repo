@@ -1,0 +1,88 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-09 - Dormant Service Account / Key Awakening, Unexpected Geo/UA & Cross-Project Token Minting
+description: |
+  REVIEW ONLY. Addresses key GCP service-account abuse patterns: (1) a Service Account or static
+  service-account key silent in the preceding 14-day baseline suddenly executing API calls from an
+  external IP; (2) static SA key authentication from offensive/unusual user agents (gcploit, curl,
+  python-requests) or new external IPs; or (3) cross-project GenerateAccessToken where a principal in
+  Project A mints short-lived tokens for a Service Account in Project B.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 1h
+queryPeriod: 14d
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, PrivilegeEscalation, LateralMovement, DefenseEvasion]
+relevantTechniques: [T1078.004, T1550.001]
+query: |
+  // REVIEW ONLY. Populate GCP_ApprovedAutomationPrincipals for legitimate cross-project orchestrators.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  let ActiveBaselineSAs = GCPAuditLogs
+  | where TimeGenerated between (ago(14d) .. ago(2h))
+  | extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), ""))
+  | where Actor endswith ".gserviceaccount.com"
+  | distinct Actor;
+  let RecentSaActivity = GCPAuditLogs
+  | where TimeGenerated > ago(2h) and ingestion_time() > ago(1h)
+  | where tostring(Status.code) in ("", "0", "OK", "200")
+  | extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      KeyName = tostring(AuthenticationInfo.serviceAccountKeyName),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+      CallerSaProject = extract(@"@([^.]+)\.iam\.gserviceaccount\.com$", 1, tolower(PrincipalEmail)),
+      TargetSaProject = extract(@"projects/([^/]+)/serviceAccounts/", 1, GCPResourceName)
+  | where Actor endswith ".gserviceaccount.com" and Actor !in (ApprovedAuto);
+  let DormantAwakening = RecentSaActivity
+  | where CallerIp !in ("private", "gce-internal-ip", "")
+  | join kind=leftanti ActiveBaselineSAs on Actor
+  | extend SignalType = iff(isnotempty(KeyName), "DormantStaticSaKeyAwakenedExternally", "DormantServiceAccountAwakenedExternally");
+  let SuspiciousKeyOrCrossProject = RecentSaActivity
+  | extend IsCrossProjectMint = ServiceName == "iamcredentials.googleapis.com"
+      and MethodName has_any ("GenerateAccessToken", "GenerateIdToken")
+      and isnotempty(CallerSaProject) and isnotempty(TargetSaProject) and CallerSaProject != TargetSaProject and TargetSaProject != "-",
+      IsLeakedKeyToolUa = isnotempty(KeyName) and CallerIp !in ("private", "gce-internal-ip", "")
+          and CallerUa matches regex @"(?i)(gcploit|Pacu|ScoutSuite|Prowler|curl/|python-requests|aiohttp|Go-http-client)"
+  | where IsCrossProjectMint or IsLeakedKeyToolUa
+  | extend SignalType = iff(IsCrossProjectMint, "CrossProjectServiceAccountTokenMint", "StaticSaKeyUsedFromSuspiciousClient");
+  union DormantAwakening, SuspiciousKeyOrCrossProject
+  | summarize FirstSeenUtc=min(TimeGenerated), EventCount=count(), Signals=make_set(SignalType, 4),
+      Methods=make_set(MethodName, 8), Targets=make_set(GCPResourceName, 8), SampleKey=take_any(KeyName)
+      by GCPProjectId=ProjectId, Actor, CallerIp, CallerUa
+  | extend SignalSummary=tostring(Signals), MethodSummary=tostring(Methods), TargetSummary=tostring(Targets),
+      EventCountStr=tostring(EventCount)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, Actor, SourceIpAddress=CallerIp,
+      CallerUa, SignalSummary, EventCountStr, SampleKey, MethodSummary, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: Actor
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  AbuseSignals: SignalSummary
+  EventCount: EventCountStr
+  ServiceAccountKey: SampleKey
+  Methods: MethodSummary
+  Targets: TargetSummary
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

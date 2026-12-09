@@ -1,0 +1,105 @@
+id: a101d003-84c1-4b21-9c01-1a7c4e000003
+name: GCP Cross-Cloud G03 - Google Apps Script Phishing or Malvertising Click to Entra/GCP Pivot
+description: |
+  REVIEW ONLY. Addresses Threat Analytics campaigns abusing Google Apps Script (script.google.com /
+  script.googleusercontent.com) for evasive login phishing and Google Ads malvertising installers:
+  correlates Safe Links allowed clicks (UrlClickEvents) or endpoint network connections to Apps Script
+  web apps with subsequent Entra OAuth application consent (AuditLogs) or GCP privileged/secret/storage
+  operations by the same user within 2 hours.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: MicrosoftThreatProtection
+    dataTypes: [UrlClickEvents, DeviceNetworkEvents]
+  - connectorId: AzureActiveDirectory
+    dataTypes: [AuditLogs]
+queryFrequency: 15m
+queryPeriod: 3h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, CredentialAccess, Persistence]
+relevantTechniques: [T1566.002, T1528, T1078.004]
+query: |
+  // REVIEW ONLY. Tune approved internal Google Apps Script macro IDs in GCP_TrustedDomainsAndScanners.
+  let ApprovedUrls = _GetWatchlist('GCP_TrustedDomainsAndScanners')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("PatternType", "")) == "AppsScriptUrl"
+  | project tostring(column_ifexists("IndicatorValue", ""));
+  let PhishOrLureClicks = union
+      (UrlClickEvents
+      | where TimeGenerated > ago(3h)
+      | where ActionType == "ClickAllowed" or IsClickedThrough == true or ThreatTypes has "Phish"
+      | where Url has_any ("script.google.com/macros/s/", "script.googleusercontent.com")
+      | where not(Url has_any (ApprovedUrls))
+      | project LureTime=TimeGenerated, LureIngest=ingestion_time(), UserUpn=tolower(AccountUpn),
+          ClickIp=IPAddress, LureUrl=Url, LureSource="SafeLinksAppsScriptClick"),
+      (DeviceNetworkEvents
+      | where Timestamp > ago(3h)
+      | where RemoteUrl has_any ("script.google.com/macros/s/", "script.googleusercontent.com")
+      | where InitiatingProcessFileName in~ ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "arc.exe")
+      | where not(RemoteUrl has_any (ApprovedUrls))
+      | project LureTime=Timestamp, LureIngest=ingestion_time(), UserUpn=tolower(InitiatingProcessAccountUpn),
+          ClickIp=LocalIP, LureUrl=RemoteUrl, LureSource="EndpointBrowserAppsScriptLure")
+  | where isnotempty(UserUpn);
+  let DownstreamAbuse = union
+      (GCPAuditLogs
+      | where TimeGenerated > ago(3h) and tostring(Status.code) in ("", "0", "OK", "200")
+      | where ServiceName in ("iam.googleapis.com", "iamcredentials.googleapis.com", "secretmanager.googleapis.com", "storage.googleapis.com", "bigquery.googleapis.com", "cloudresourcemanager.googleapis.com")
+      | extend ActorUpn = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+          ActionIp = tostring(RequestMetadata.callerIp)
+      | where isnotempty(ActorUpn) and ActionIp !in ("private", "gce-internal-ip", "")
+      | project ActionTime=TimeGenerated, ActionIngest=ingestion_time(), ActorUpn, ActionIp,
+          TargetPlane="GCPAuditLogs", GCPProjectId=ProjectId, Operation=strcat(ServiceName, ":", MethodName),
+          TargetResource=GCPResourceName),
+      (AuditLogs
+      | where TimeGenerated > ago(3h) and Result =~ "success"
+      | where OperationName in~ ("Consent to application", "Add OAuth2PermissionGrant", "Add delegated permission grant")
+      | extend ActorUpn = tolower(tostring(InitiatedBy.user.userPrincipalName)),
+          ActionIp = tostring(InitiatedBy.user.ipAddress),
+          TargetApp = tostring(TargetResources[0].displayName)
+      | where isnotempty(ActorUpn)
+      | project ActionTime=TimeGenerated, ActionIngest=ingestion_time(), ActorUpn, ActionIp,
+          TargetPlane="EntraOAuthConsent", GCPProjectId="EntraTenant", Operation=OperationName,
+          TargetResource=TargetApp);
+  PhishOrLureClicks
+  | join kind=inner DownstreamAbuse on $left.UserUpn == $right.ActorUpn
+  | where ActionTime between (LureTime .. (LureTime + 2h))
+  | extend CorrelationIngest = max_of(LureIngest, ActionIngest)
+  | where CorrelationIngest > ago(15m)
+  | summarize FirstActionTime=min(ActionTime), Operations=make_set(Operation, 8), Targets=make_set(TargetResource, 8),
+      LureUrl=take_any(LureUrl)
+      by UserUpn, ActionIp, LureSource, TargetPlane, GCPProjectId
+  | extend OpSummary = tostring(Operations), TargetSummary = tostring(Targets)
+  | project TimeGenerated=FirstActionTime, UserUpn, SourceIpAddress=ActionIp, LureSource, LureUrl,
+      TargetPlane, GCPProjectId, OpSummary, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: UserUpn
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: URL
+    fieldMappings:
+      - identifier: Url
+        columnName: LureUrl
+customDetails:
+  GCPProjectId: GCPProjectId
+  LureSource: LureSource
+  TargetPlane: TargetPlane
+  Operations: OpSummary
+  Targets: TargetSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

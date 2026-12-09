@@ -1,0 +1,101 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-06b - SCC Active Threat Correlated with GCPAuditLogs, VPC Flow & Entra Identity Bridge
+description: |
+  REVIEW ONLY. Multi-table enrichment rule joining ACTIVE High/Critical GoogleCloudSCC threat findings
+  with mutating GCPAuditLogs API calls (+/- 60m by ProjectId + PrincipalEmail or CallerIp), outbound
+  GCPVPCFlow byte volume from the affected project/IP, and verified Microsoft Entra identity context
+  from GCP_EntraIdentityMap.
+severity: High
+requiredDataConnectors:
+  - connectorId: GoogleSCCDefinition
+    dataTypes: [GoogleCloudSCC]
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: GCPVPCFlowLogsDefinition
+    dataTypes: [GCPVPCFlow]
+queryFrequency: 15m
+queryPeriod: 2h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, PrivilegeEscalation, Collection, Exfiltration]
+relevantTechniques: [T1078, T1530]
+query: |
+  // REVIEW ONLY. Validate GoogleCloudSCC, GCPAuditLogs, and GCPVPCFlow schemas via D02, D04, D05 first.
+  let IdentityMap = _GetWatchlist('GCP_EntraIdentityMap')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project GcpPrincipalEmail=tolower(tostring(column_ifexists("GcpPrincipalEmail", ""))),
+      EntraUPN=tostring(column_ifexists("EntraUPN", "")),
+      EntraObjectId=tostring(column_ifexists("EntraObjectId", ""));
+  let SccThreats = GoogleCloudSCC
+  | where TimeGenerated > ago(1h)
+  | extend FindingJson = parse_json(Findings)
+  | extend FindingName = tostring(FindingJson.name)
+  | where isnotempty(FindingName)
+  | summarize arg_max(TimeGenerated, *) by FindingName
+  | where ingestion_time() > ago(15m)
+  | extend State = tostring(FindingJson.state), MuteState = tostring(FindingJson.mute),
+      SccSeverity = toupper(tostring(FindingJson.severity)),
+      FindingClass = toupper(coalesce(tostring(FindingJson.findingClass), "THREAT")),
+      Category = tostring(FindingJson.category),
+      ResourceName = tostring(FindingJson.resourceName),
+      GCPProjectId = coalesce(extract(@"projects/([^/]+)", 1, tostring(FindingJson.resourceName)), ""),
+      GcpPrincipalEmail = tolower(coalesce(tostring(FindingJson.access.principalEmail), "")),
+      CallerIp = coalesce(tostring(FindingJson.access.callerIp), tostring(FindingJson.connections[0].sourceIp), ""),
+      ExternalUri = tostring(FindingJson.externalUri)
+  | where State == "ACTIVE" and MuteState != "MUTED" and SccSeverity in ("CRITICAL", "HIGH")
+  | where FindingClass == "THREAT" or Category has_any ("Persistence:", "Execution:", "Exfiltration:", "Privilege Escalation:", "Credential Access:");
+  let AuditContext = GCPAuditLogs
+  | where TimeGenerated > ago(2h) and tostring(Status.code) in ("", "0", "OK", "200")
+  | extend GcpPrincipalEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), ""))
+  | where isnotempty(GcpPrincipalEmail)
+  | summarize RecentMethods=make_set(MethodName, 10), RecentServices=make_set(ServiceName, 8), AuditCallCount=count()
+      by GCPProjectId=ProjectId, GcpPrincipalEmail;
+  let VpcContext = GCPVPCFlow
+  | where TimeGenerated > ago(2h) and isnotempty(DestIp)
+  | summarize EgressBytes=sum(coalesce(tolong(BytesSent), 0)), DestCountries=make_set(DestLocationCountry, 6)
+      by GCPProjectId=ProjectId, CallerIp=DestIp;
+  SccThreats
+  | join kind=leftouter AuditContext on GCPProjectId, GcpPrincipalEmail
+  | join kind=leftouter VpcContext on GCPProjectId, CallerIp
+  | join kind=leftouter IdentityMap on GcpPrincipalEmail
+  | where coalesce(AuditCallCount, 0) > 0 or coalesce(EgressBytes, 0) > 0 or isnotempty(EntraUPN)
+  | extend AuditMethodSummary = tostring(coalesce(RecentMethods, dynamic([]))),
+      EgressBytesStr = tostring(coalesce(EgressBytes, 0)),
+      DestCountrySummary = tostring(coalesce(DestCountries, dynamic([])))
+  | project TimeGenerated, FindingName, SccSeverity, Category, GCPProjectId, ResourceName,
+      GcpPrincipalEmail, EntraUPN=coalesce(EntraUPN, ""), EntraObjectId=coalesce(EntraObjectId, ""),
+      SourceIpAddress=CallerIp, AuditMethodSummary, EgressBytesStr, DestCountrySummary, ExternalUri
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: GcpPrincipalEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: CloudApplication
+    fieldMappings:
+      - identifier: Name
+        columnName: ResourceName
+customDetails:
+  GCPProjectId: GCPProjectId
+  FindingId: FindingName
+  Category: Category
+  EntraUPN: EntraUPN
+  EntraObjectId: EntraObjectId
+  RecentAuditMethods: AuditMethodSummary
+  VpcFlowBytes: EgressBytesStr
+  DestCountries: DestCountrySummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT12H
+    matchingMethod: Selected
+    groupByCustomDetails: [FindingId, GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

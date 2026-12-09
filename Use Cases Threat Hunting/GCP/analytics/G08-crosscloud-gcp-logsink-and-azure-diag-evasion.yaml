@@ -1,0 +1,91 @@
+id: a101d008-84c1-4b21-9c01-1a7c4e000008
+name: GCP Cross-Cloud G08 - Coordinated GCP Log Sink/Exclusion & Azure Diagnostic Evasion
+description: |
+  REVIEW ONLY. Detects cross-cloud telemetry defense evasion when an actor deletes or modifies a
+  Google Cloud Logging sink, creates a logging exclusion filter, or deletes a Sentinel Pub/Sub export
+  subscription in GCPAuditLogs AND simultaneously disables Azure diagnostic settings, Sentinel alert
+  rules, or Sentinel automation rules in AzureActivity within 60 minutes (or targets a protected
+  Sentinel export sink in GCP_ProtectedLoggingAssets alongside Azure control-plane activity).
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: AzureActivity
+    dataTypes: [AzureActivity]
+queryFrequency: 15m
+queryPeriod: 2h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [DefenseEvasion]
+relevantTechniques: [T1562.008]
+query: |
+  // REVIEW ONLY. Populate GCP_ProtectedLoggingAssets with the exact Pub/Sub topic, subscription, and Log Sink exporting to Sentinel.
+  let ProtectedSinks = _GetWatchlist('GCP_ProtectedLoggingAssets')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("AssetIdentifier", "")));
+  let GcpLogTamper = GCPAuditLogs
+  | where TimeGenerated > ago(2h) and tostring(Status.code) in ("", "0", "OK", "200")
+  | where (ServiceName == "logging.googleapis.com" and MethodName has_any ("DeleteSink", "UpdateSink", "CreateExclusion", "UpdateExclusion"))
+      or (ServiceName == "pubsub.googleapis.com" and MethodName has_any ("DeleteSubscription", "DeleteTopic", "UpdateSubscription", "ModifyPushConfig"))
+  | extend GcpActor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      GcpIp = tostring(RequestMetadata.callerIp),
+      IsProtectedSink = tolower(GCPResourceName) has_any (ProtectedSinks)
+  | project GcpTime=TimeGenerated, GcpIngest=ingestion_time(), GCPProjectId=ProjectId,
+      GcpActor, GcpIp, GcpMethod=MethodName, GcpResource=GCPResourceName, IsProtectedSink;
+  let AzureLogTamper = AzureActivity
+  | where TimeGenerated > ago(2h) and ActivityStatusValue in~ ("Succeeded", "Accepted")
+  | where OperationNameValue has_any (
+      "Microsoft.Insights/diagnosticSettings/delete",
+      "Microsoft.Insights/logProfiles/delete",
+      "Microsoft.SecurityInsights/alertRules/delete",
+      "Microsoft.SecurityInsights/automationRules/delete",
+      "Microsoft.SecurityInsights/dataConnectors/delete")
+  | extend AzureCaller = tolower(Caller), AzureIp = CallerIpAddress
+  | project AzTime=TimeGenerated, AzIngest=ingestion_time(), AzureSubscriptionId=SubscriptionId,
+      AzureCaller, AzureIp, AzOperation=OperationNameValue, AzResource=_ResourceId;
+  let PairedByActor = GcpLogTamper
+  | join kind=inner AzureLogTamper on $left.GcpActor == $right.AzureCaller
+  | where abs(datetime_diff('minute', GcpTime, AzTime)) <= 60;
+  let PairedByIp = GcpLogTamper
+  | where isnotempty(GcpIp) and GcpIp !in ("private", "gce-internal-ip")
+  | join kind=inner (AzureLogTamper | where isnotempty(AzureIp)) on $left.GcpIp == $right.AzureIp
+  | where abs(datetime_diff('minute', GcpTime, AzTime)) <= 60;
+  union PairedByActor, PairedByIp
+  | extend CorrelationIngest = max_of(GcpIngest, AzIngest)
+  | where CorrelationIngest > ago(15m)
+  | summarize FirstTime=min(min_of(GcpTime, AzTime)), GcpActions=make_set(strcat(GcpMethod, "->", GcpResource), 8),
+      AzActions=make_set(strcat(AzOperation, "->", AzResource), 8), ProtectedHit=max(iff(IsProtectedSink, 1, 0))
+      by GCPProjectId, AzureSubscriptionId, GcpActor, AzureCaller,
+         SourceIpAddress=coalesce(iff(isnotempty(GcpIp) and GcpIp != "private", GcpIp, ""), AzureIp)
+  | extend GcpSummary = tostring(GcpActions), AzSummary = tostring(AzActions),
+      ProtectedFlag = iff(ProtectedHit == 1, "ProtectedSentinelSinkHit", "GeneralCrossCloudLogTamper")
+  | project TimeGenerated=FirstTime, GCPProjectId, AzureSubscriptionId, GcpActor, AzureCaller,
+      SourceIpAddress, ProtectedFlag, GcpSummary, AzSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: GcpActor
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  AzureSubscription: AzureSubscriptionId
+  AzureCaller: AzureCaller
+  ProtectedStatus: ProtectedFlag
+  GcpLogTamper: GcpSummary
+  AzureLogTamper: AzSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

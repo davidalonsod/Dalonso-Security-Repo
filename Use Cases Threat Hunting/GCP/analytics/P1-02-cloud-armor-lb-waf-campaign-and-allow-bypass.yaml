@@ -1,0 +1,110 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P1-02 - Cloud Armor Load Balancer/CDN Attack Campaign & Deny-to-Accept Bypass
+description: |
+  REVIEW ONLY. Net-new detection for GCPLoadBalancerLogs_CL and GCPCDN (native Sentinel ships zero
+  Analytic Rules for either connector): detects (1) an external ClientIp triggering >= 15 Cloud Armor
+  DENY/THROTTLE exploit blocks on a BackendService and subsequently achieving HTTP 200-399 ACCEPT
+  responses on non-static application paths within 30 minutes, or (2) distributed multi-IP web
+  exploitation (>= 15 distinct IPs hitting one BackendService with Cloud Armor preconfigured rules).
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPLoadBalancerLogs
+    dataTypes: [GCPLoadBalancerLogs_CL]
+  - connectorId: GCPCDNDataConnector
+    dataTypes: [GCPCDN]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess]
+relevantTechniques: [T1190]
+query: |
+  // REVIEW ONLY. Allowlist approved DAST / pentest scanner IPs in GCP_TrustedDomainsAndScanners.
+  let ApprovedScanners = _GetWatchlist('GCP_TrustedDomainsAndScanners')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("PatternType", "")) == "SourceIp"
+  | project tostring(column_ifexists("IndicatorValue", ""));
+  let EdgeEvents = materialize(
+      union
+          (GCPLoadBalancerLogs_CL
+          | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+          | extend ClientIp = coalesce(RemoteIp, PayloadRemoteIp, ""),
+              Outcome = toupper(coalesce(tostring(EnforcedSecurityPolicy.outcome), tostring(EnforcedEdgeSecurityPolicy.outcome), "ACCEPT")),
+              PolicyName = coalesce(tostring(EnforcedSecurityPolicy.name), tostring(EnforcedEdgeSecurityPolicy.name), "None"),
+              RuleExpr = tostring(EnforcedSecurityPolicy.preconfiguredExprIds),
+              StatusInt = toint(RequestStatus),
+              CleanUrl = tostring(split(RequestUrl, "?")[0])
+          | project TimeGenerated, GCPProjectId=ProjectId, BackendService=BackendServiceName,
+              ClientIp, Outcome, PolicyName, RuleExpr, StatusInt, CleanUrl, UserAgent),
+          (GCPCDN
+          | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+          | extend ClientIp = coalesce(HttpRequestRemoteIP, RemoteIP, ""),
+              Outcome = toupper(coalesce(EnforcedEdgeSecurityPolicyOutcome, "ACCEPT")),
+              PolicyName = coalesce(EnforcedEdgeSecurityPolicyName, "None"),
+              RuleExpr = EnforcedEdgeSecurityPolicyConfiguredAction,
+              StatusInt = toint(HttpRequestStatus),
+              CleanUrl = tostring(split(HttpRequestRequestUrl, "?")[0])
+          | project TimeGenerated, GCPProjectId=ResourceLabelsProjectID, BackendService=ResourceLabelsBackendServiceName,
+              ClientIp, Outcome, PolicyName, RuleExpr, StatusInt, CleanUrl, UserAgent=HttpRequestUserAgent)
+      | where isnotempty(ClientIp) and ClientIp !in (ApprovedScanners)
+  );
+  let ArmorDenies = EdgeEvents
+  | where Outcome in ("DENY", "THROTTLE")
+  | summarize FirstDenyUtc=min(TimeGenerated), LastDenyUtc=max(TimeGenerated),
+      DeniedCount=count(), MatchedRules=make_set(RuleExpr, 10)
+      by GCPProjectId, BackendService, PolicyName, ClientIp
+  | where DeniedCount >= 15;
+  let SubsequentAccepts = EdgeEvents
+  | where Outcome in ("ACCEPT", "ALLOW") and StatusInt between (200 .. 399)
+  | where not(CleanUrl matches regex @"(?i)\.(css|js|png|jpg|jpeg|svg|ico|woff2?)$")
+  | summarize LastAcceptUtc=max(TimeGenerated), AllowedAppCount=count(), AllowedUrls=make_set(CleanUrl, 12),
+      SampleUa=take_any(UserAgent)
+      by GCPProjectId, BackendService, ClientIp;
+  let BypassCandidates = ArmorDenies
+  | join kind=inner SubsequentAccepts on GCPProjectId, BackendService, ClientIp
+  | where LastAcceptUtc between (FirstDenyUtc .. (LastDenyUtc + 30m))
+  | project TimeGenerated=LastAcceptUtc, GCPProjectId, BackendService, PolicyName, SourceIpAddress=ClientIp,
+      CampaignType="CloudArmorDenyToAcceptBypassCandidate",
+      DeniedRequests=tostring(DeniedCount), AllowedRequests=tostring(AllowedAppCount),
+      RuleSummary=tostring(MatchedRules), TargetUrls=tostring(AllowedUrls), SampleUa;
+  let DistributedCampaign = EdgeEvents
+  | where Outcome in ("DENY", "THROTTLE") and PolicyName != "None"
+  | summarize TimeGenerated=min(TimeGenerated), DistinctIps=dcount(ClientIp), TotalBlocks=count(),
+      SampleIp=take_any(ClientIp), MatchedRules=make_set(RuleExpr, 10), SampleUrls=make_set(CleanUrl, 8),
+      SampleUa=take_any(UserAgent)
+      by GCPProjectId, BackendService, PolicyName
+  | where DistinctIps >= 15 and TotalBlocks >= 150
+  | project TimeGenerated, GCPProjectId, BackendService, PolicyName, SourceIpAddress=SampleIp,
+      CampaignType="DistributedMultiIpCloudArmorAttack",
+      DeniedRequests=tostring(TotalBlocks), AllowedRequests="0",
+      RuleSummary=tostring(MatchedRules), TargetUrls=tostring(SampleUrls), SampleUa;
+  union BypassCandidates, DistributedCampaign
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: CloudApplication
+    fieldMappings:
+      - identifier: Name
+        columnName: BackendService
+customDetails:
+  GCPProjectId: GCPProjectId
+  SecurityPolicy: PolicyName
+  CampaignType: CampaignType
+  DeniedRequests: DeniedRequests
+  AllowedRequests: AllowedRequests
+  MatchedRules: RuleSummary
+  TargetUrls: TargetUrls
+  SampleUserAgent: SampleUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT2H
+    matchingMethod: Selected
+    groupByCustomDetails: [GCPProjectId, SecurityPolicy, CampaignType]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

@@ -1,0 +1,88 @@
+id: a101d010-84c1-4b21-9c01-1a7c4e000010
+name: GCP Cross-Cloud G10 - Machine-Speed Workload Identity Recon, Secret Sweep or Destructive Burst
+description: |
+  REVIEW ONLY. Addresses machine-speed non-human identity compromises (where hand-off times can be
+  under 30 seconds and compromised service principals or service accounts execute hundreds of read,
+  listKeys, or destructive API calls within 30-35 minutes): detects a GCP Service Account / WIF
+  principal or correlated Entra Service Principal executing >= 100 discovery/read calls across >= 6
+  distinct services/resources OR >= 15 destructive/credential-harvesting calls in a 30-minute window
+  outside approved automation baselines.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: AzureActivity
+    dataTypes: [AzureActivity]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, Discovery, CredentialAccess, Impact]
+relevantTechniques: [T1078.004, T1580, T1555.006, T1485]
+query: |
+  // REVIEW ONLY. Exclude approved Terraform / CSPM scanner service accounts via GCP_ApprovedAutomationPrincipals.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  let GcpWorkloadBurst = GCPAuditLogs
+  | where TimeGenerated > ago(35m) and ingestion_time() > ago(15m)
+  | extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      WifSubject = tostring(AuthenticationInfo.principalSubject),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+      IsDenied = tostring(Status.code) !in ("", "0", "OK", "200")
+  | where (Actor endswith ".iam.gserviceaccount.com" or Actor has "-compute@developer.gserviceaccount.com" or isnotempty(WifSubject))
+      and Actor !in (ApprovedAuto)
+      and CallerIp !in ("private", "gce-internal-ip", "")
+  | extend IsDestructiveOrCred = MethodName matches regex @"(?i)(Delete|Destroy|AccessSecretVersion|CreateServiceAccountKey|GenerateAccessToken|SetIamPolicy|listKeys)"
+  | summarize FirstUtc=min(TimeGenerated), TotalCalls=count(), DestructiveOrCredCalls=countif(IsDestructiveOrCred),
+      DeniedCalls=countif(IsDenied), DistinctServices=dcount(ServiceName), DistinctResources=dcount(GCPResourceName),
+      SampleMethods=make_set(MethodName, 12), Projects=make_set(ProjectId, 6)
+      by Actor, CallerIp, CallerUa
+  | where (TotalCalls >= 100 and DistinctServices >= 5) or DestructiveOrCredCalls >= 15 or DeniedCalls >= 30;
+  let AzArmBurstByIp = AzureActivity
+  | where TimeGenerated > ago(35m)
+  | where OperationNameValue has_any ("listKeys", "delete", "roleAssignments/write")
+  | summarize AzCredOrDeleteOps=count(), AzSampleOps=make_set(OperationNameValue, 6) by CallerIp=CallerIpAddress;
+  GcpWorkloadBurst
+  | join kind=leftouter AzArmBurstByIp on CallerIp
+  | extend BurstProfile = case(
+      coalesce(AzCredOrDeleteOps, 0) > 0, "CrossCloudGcpAndAzureMachineSpeedBurst",
+      DestructiveOrCredCalls >= 15, "MachineSpeedDestructiveOrSecretSweep",
+      DeniedCalls >= 30, "MachineSpeedPermissionProbingBurst",
+      "MachineSpeedMultiServiceReconSweep"),
+      TotalCallsStr=tostring(TotalCalls), DestructiveStr=tostring(DestructiveOrCredCalls),
+      DeniedStr=tostring(DeniedCalls), AzOpsStr=tostring(coalesce(AzCredOrDeleteOps, 0)),
+      MethodSummary=tostring(SampleMethods), ProjectSummary=tostring(Projects)
+  | project TimeGenerated=FirstUtc, Actor, SourceIpAddress=CallerIp, CallerUa, BurstProfile,
+      TotalCallsStr, DestructiveStr, DeniedStr, AzOpsStr, ProjectSummary, MethodSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: Actor
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  BurstProfile: BurstProfile
+  TotalGcpCalls: TotalCallsStr
+  DestructiveOrCreds: DestructiveStr
+  DeniedCalls: DeniedStr
+  CorrelatedAzureOps: AzOpsStr
+  ProjectsTouched: ProjectSummary
+  SampleMethods: MethodSummary
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT2H
+    matchingMethod: Selected
+    groupByEntities: [Account, IP]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

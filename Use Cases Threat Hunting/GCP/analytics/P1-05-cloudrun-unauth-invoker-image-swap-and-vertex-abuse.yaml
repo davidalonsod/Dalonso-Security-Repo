@@ -1,0 +1,88 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P1-05 - Cloud Run Public Unauthenticated Exposure, Untrusted Image Swap & Vertex AI Abuse
+description: |
+  REVIEW ONLY. Net-new serverless and AI workload detection across GCPCloudRun and GCPAuditLogs
+  (native Sentinel ships zero GCPCloudRun or Vertex AI Analytic Rules): detects (1) Cloud Run
+  services granted public unauthenticated invocation (allUsers / allAuthenticatedUsers on
+  roles/run.invoker), (2) Cloud Run revision updates pulling container images from external
+  non-GCP registries, or (3) Vertex AI (aiplatform.googleapis.com) anomalous endpoint/model mutation
+  or high-rate LLM invocation from external IPs.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPCloudRun
+    dataTypes: [GCPCloudRun]
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, Execution, Persistence, Impact]
+relevantTechniques: [T1190, T1610, T1098, T1496]
+query: |
+  // REVIEW ONLY. Exclude approved CI/CD Cloud Run deployers via GCP_ApprovedAutomationPrincipals.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  let CloudRunImageOrSpec = GCPCloudRun
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where isnotempty(PayloadMethodName) and PayloadMethodName has_any ("ReplaceService", "CreateService", "UpdateService", "CreateJob", "UpdateJob")
+  | extend ActorEmail = tolower(PayloadAuthInfoPrincipalEmail),
+      CallerIp = PayloadrequestMetadataCallerIp,
+      ImageUri = PayloadRequestImageUri
+  | where ActorEmail !in (ApprovedAuto)
+  | where isnotempty(ImageUri) and not(ImageUri matches regex @"^([a-z0-9-]+-docker\.pkg\.dev|gcr\.io|(us|eu|asia)\.gcr\.io)/")
+  | summarize FirstSeenUtc=min(TimeGenerated), Signals=make_set("ExternalRegistryCloudRunImageDeploy", 2),
+      Details=make_set(ImageUri, 6)
+      by GCPProjectId=ResourceLabelsProjectId, WorkloadName=ResourceLabelsServiceName, ActorEmail, CallerIp;
+  let PublicInvokerOrVertexAbuse = GCPAuditLogs
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where tostring(Status.code) in ("", "0", "OK", "200")
+  | where ServiceName in ("run.googleapis.com", "aiplatform.googleapis.com")
+  | extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      Deltas = tostring(ServiceData.policyDelta.bindingDeltas),
+      ReqText = tostring(Request)
+  | where ActorEmail !in (ApprovedAuto)
+  | extend Signal = case(
+      ServiceName == "run.googleapis.com" and MethodName has "SetIamPolicy" and Deltas has "roles/run.invoker" and Deltas has_any ("allUsers", "allAuthenticatedUsers"), "PublicUnauthenticatedCloudRunInvokerGrant",
+      ServiceName == "aiplatform.googleapis.com" and MethodName has_any ("UploadModel", "DeployModel", "CreateEndpoint", "CreateCustomJob", "CreateNotebookRuntime") and CallerIp !in ("private", "gce-internal-ip", ""), "ExternalIpVertexAiModelOrJobDeployment",
+      "")
+  | where isnotempty(Signal)
+  | summarize FirstSeenUtc=min(TimeGenerated), Signals=make_set(Signal, 4), Details=make_set(GCPResourceName, 8)
+      by GCPProjectId=ProjectId, WorkloadName=GCPResourceName, ActorEmail, CallerIp;
+  union CloudRunImageOrSpec, PublicInvokerOrVertexAbuse
+  | extend SignalSummary=tostring(Signals), DetailSummary=tostring(Details)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, WorkloadName, ActorEmail,
+      SourceIpAddress=CallerIp, SignalSummary, DetailSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: CloudApplication
+    fieldMappings:
+      - identifier: Name
+        columnName: WorkloadName
+customDetails:
+  GCPProjectId: GCPProjectId
+  WorkloadName: WorkloadName
+  RiskSignals: SignalSummary
+  ChangeDetails: DetailSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

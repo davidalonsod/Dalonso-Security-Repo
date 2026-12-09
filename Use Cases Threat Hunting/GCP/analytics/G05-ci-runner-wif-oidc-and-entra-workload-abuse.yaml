@@ -1,0 +1,99 @@
+id: a101d005-84c1-4b21-9c01-1a7c4e000005
+name: GCP Cross-Cloud G05 - CI/CD Runner WIF OIDC & Entra Workload New Source Accessing GCP Secrets or IAM
+description: |
+  REVIEW ONLY. Inspired by mass GitHub Actions workflow injection and Trivy CI-runner supply-chain
+  credential exfiltration: detects an established Microsoft Entra workload identity
+  (AADServicePrincipalSignInLogs) or GCP Workload Identity Federation principal authenticating from
+  an external IP absent from its preceding 7-day baseline and invoking GCP Secret Manager, Artifact
+  Registry, or IAM token/policy APIs within 30 minutes.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: AzureActiveDirectory
+    dataTypes: [AADServicePrincipalSignInLogs]
+queryFrequency: 1h
+queryPeriod: 7d
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [CredentialAccess, PrivilegeEscalation, DefenseEvasion]
+relevantTechniques: [T1078.004, T1550.001, T1555.006]
+query: |
+  // REVIEW ONLY. Populate GCP_ApprovedAutomationPrincipals to allowlist dynamic self-hosted runner CIDRs if applicable.
+  let IdentityMap = _GetWatchlist('GCP_EntraIdentityMap')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("IdentityType", "")) == "ServicePrincipal"
+  | project GcpPrincipalEmail=tolower(tostring(column_ifexists("GcpPrincipalEmail", ""))),
+      GcpPrincipalSubject=tolower(tostring(column_ifexists("GcpPrincipalSubject", ""))),
+      EntraObjectId=tolower(tostring(column_ifexists("EntraObjectId", "")));
+  let HistoricalRunnerIps = materialize(
+      union
+          (GCPAuditLogs
+          | where TimeGenerated between (ago(7d) .. ago(2h))
+          | extend Subj = tolower(tostring(AuthenticationInfo.principalSubject)),
+              Principal = tolower(PrincipalEmail),
+              CallerIp = tostring(RequestMetadata.callerIp)
+          | where (Subj has "/workloadidentitypools/" or Principal endswith ".iam.gserviceaccount.com") and isnotempty(CallerIp)
+          | distinct Principal, CallerIp),
+          (AADServicePrincipalSignInLogs
+          | where TimeGenerated between (ago(7d) .. ago(2h)) and ResultType == "0" and isnotempty(IPAddress)
+          | distinct Principal=tolower(ServicePrincipalId), CallerIp=IPAddress)
+  );
+  let KnownPrincipals = HistoricalRunnerIps | distinct Principal;
+  let RecentWifOrSaCalls = GCPAuditLogs
+  | where TimeGenerated > ago(2h) and ingestion_time() > ago(1h)
+  | where tostring(Status.code) in ("", "0", "OK", "200")
+  | where ServiceName in ("secretmanager.googleapis.com", "iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com", "artifactregistry.googleapis.com", "storage.googleapis.com")
+  | extend Principal = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      WifSubject = tolower(tostring(AuthenticationInfo.principalSubject)),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent)
+  | where (WifSubject has "/workloadidentitypools/" or Principal endswith ".iam.gserviceaccount.com")
+      and isnotempty(CallerIp) and CallerIp !in ("private", "gce-internal-ip")
+  | join kind=inner KnownPrincipals on Principal
+  | join kind=leftanti HistoricalRunnerIps on Principal, CallerIp
+  | join kind=leftouter IdentityMap on $left.Principal == $right.GcpPrincipalEmail;
+  let RecentEntraSpNewIps = AADServicePrincipalSignInLogs
+  | where TimeGenerated > ago(2h) and ResultType == "0" and isnotempty(IPAddress)
+  | extend EntraObjectId = tolower(ServicePrincipalId)
+  | summarize EntraSigninId=take_any(Id), ServicePrincipalName=take_any(ServicePrincipalName), FederatedCredId=take_any(FederatedCredentialId)
+      by EntraObjectId, CallerIp=IPAddress;
+  RecentWifOrSaCalls
+  | join kind=leftouter RecentEntraSpNewIps on EntraObjectId, CallerIp
+  | where isnotempty(WifSubject) or isnotempty(EntraSigninId)
+  | summarize FirstSeenUtc=min(TimeGenerated), Methods=make_set(MethodName, 10), Targets=make_set(GCPResourceName, 10),
+      CallerUa=take_any(CallerUa), WifSubject=take_any(WifSubject), EntraSpName=take_any(ServicePrincipalName),
+      EntraSigninId=take_any(EntraSigninId)
+      by GCPProjectId=ProjectId, Principal, CallerIp
+  | extend MethodSummary = tostring(Methods), TargetSummary = tostring(Targets),
+      CrossCloudLink = iff(isnotempty(EntraSigninId), strcat("MatchedEntraSpSignin:", EntraSpName), "GcpWifNewRunnerIp")
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, GcpPrincipal=Principal, WifSubject,
+      SourceIpAddress=CallerIp, CallerUa, CrossCloudLink, EntraSigninId=coalesce(EntraSigninId, ""), MethodSummary, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: GcpPrincipal
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  WifSubject: WifSubject
+  CrossCloudLink: CrossCloudLink
+  EntraSigninId: EntraSigninId
+  CallerUserAgent: CallerUa
+  Methods: MethodSummary
+  Targets: TargetSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByEntities: [Account, IP]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

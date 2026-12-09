@@ -1,0 +1,88 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P1-03a - GCPVPCFlow Internal Port/Host Scan & High-Volume Rare-Geo Egress
+description: |
+  REVIEW ONLY. Net-new GCPVPCFlow detection (native Sentinel ships zero GCPVPCFlow Analytic Rules):
+  detects internal horizontal/vertical port reconnaissance from a Compute VM or GKE Pod (>= 30
+  distinct internal IPs or >= 25 ports in 15m) and high-volume external data egress (>= 100 MB in
+  15m) to non-Google external endpoints, preserving GKE Cluster/Namespace/Pod and destination
+  Country/ASN attribution.
+severity: Medium
+requiredDataConnectors:
+  - connectorId: GCPVPCFlowLogsDefinition
+    dataTypes: [GCPVPCFlow]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Discovery, Exfiltration]
+relevantTechniques: [T1046, T1048]
+query: |
+  // REVIEW ONLY. Allowlist Cloud NAT gateways, GKE ingress proxies, and vulnerability scanners in GCP_NetworkInfraAllowlist.
+  let InfraAllow = _GetWatchlist('GCP_NetworkInfraAllowlist')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tostring(column_ifexists("NatOrProxyIp", ""));
+  let Flows = materialize(
+      GCPVPCFlow
+      | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+      | where isnotempty(SrcIp) and isnotempty(DestIp) and SrcIp !in (InfraAllow)
+      | extend BytesLong = coalesce(tolong(BytesSent), 0),
+          DestPortInt = coalesce(toint(DestPort), 0),
+          WorkloadName = coalesce(
+              iff(isnotempty(SrcGkeClusterName), strcat(SrcGkeClusterName, "/", SrcGkePodNamespace, "/", SrcGkePodName), ""),
+              SrcInstanceVmName,
+              "UnattributedWorkload")
+  );
+  let InternalScans = Flows
+  | where ipv4_is_private(SrcIp) and ipv4_is_private(DestIp)
+  | summarize FirstFlowUtc=min(TimeGenerated), DistinctTargets=dcount(DestIp), DistinctPorts=dcount(DestPortInt),
+      TotalBytes=sum(BytesLong), SamplePorts=make_set(DestPortInt, 12)
+      by GCPProjectId=ProjectId, VpcName=SrcVpcName, SrcIp, WorkloadName
+  | where DistinctTargets >= 30 or DistinctPorts >= 25
+  | project TimeGenerated=FirstFlowUtc, GCPProjectId, VpcName, SourceIpAddress=SrcIp, DestinationIp="InternalSubnets",
+      WorkloadName, BehaviorType=iff(DistinctTargets >= 30, "HorizontalInternalHostScan", "VerticalInternalPortScan"),
+      DestCountry="Internal", DestAsn="Internal",
+      TotalMegabytes=tostring(round(todouble(TotalBytes) / 1048576.0, 2)),
+      TargetMetric=strcat("Targets:", tostring(DistinctTargets), " Ports:", tostring(DistinctPorts));
+  let HighExternalEgress = Flows
+  | where ipv4_is_private(SrcIp) and isnotnull(parse_ipv4(DestIp)) and ipv4_is_private(DestIp) == false
+  | where isempty(DestGoogleServiceType)
+  | summarize FirstFlowUtc=min(TimeGenerated), TotalBytes=sum(BytesLong), DistinctPorts=dcount(DestPortInt)
+      by GCPProjectId=ProjectId, VpcName=SrcVpcName, SrcIp, DestIp, WorkloadName, DestLocationCountry, DestLocationAsn
+  | where TotalBytes >= 104857600
+  | project TimeGenerated=FirstFlowUtc, GCPProjectId, VpcName, SourceIpAddress=SrcIp, DestinationIp=DestIp,
+      WorkloadName, BehaviorType="HighVolumeExternalIpEgress",
+      DestCountry=coalesce(DestLocationCountry, "Unknown"), DestAsn=coalesce(DestLocationAsn, "Unknown"),
+      TotalMegabytes=tostring(round(todouble(TotalBytes) / 1048576.0, 2)),
+      TargetMetric=strcat("Ports:", tostring(DistinctPorts));
+  union InternalScans, HighExternalEgress
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: WorkloadName
+customDetails:
+  GCPProjectId: GCPProjectId
+  VpcName: VpcName
+  DestinationIp: DestinationIp
+  BehaviorType: BehaviorType
+  DestCountry: DestCountry
+  DestAsn: DestAsn
+  TotalMegabytes: TotalMegabytes
+  ScanOrPortMetric: TargetMetric
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: false
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [IP]
+    groupByCustomDetails: [GCPProjectId, BehaviorType]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

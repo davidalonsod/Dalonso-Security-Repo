@@ -1,0 +1,95 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P1-03b - GCPVPCFlow Threat-Intel IP Egress & Low-Jitter C2 Beaconing
+description: |
+  REVIEW ONLY. Correlates GCPVPCFlow outbound internet sessions from Compute Engine VMs and GKE Pods
+  against active IPv4 indicators in ThreatIntelIndicators AND detects low-jitter periodic egress
+  beaconing across >= 12 distinct 5-minute intervals to external non-Google destinations.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPVPCFlowLogsDefinition
+    dataTypes: [GCPVPCFlow]
+  - connectorId: ThreatIntelligence
+    dataTypes: [ThreatIntelIndicators]
+queryFrequency: 1h
+queryPeriod: 14d
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [CommandAndControl]
+relevantTechniques: [T1071]
+query: |
+  // REVIEW ONLY. Validate GCPVPCFlow and ThreatIntelIndicators schemas first.
+  let InfraAllow = _GetWatchlist('GCP_NetworkInfraAllowlist')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tostring(column_ifexists("NatOrProxyIp", ""));
+  let ActiveIpTi = ThreatIntelIndicators
+  | where TimeGenerated > ago(14d)
+  | summarize arg_max(TimeGenerated, *) by Id
+  | where IsActive == true and IsDeleted != true and Revoked != true
+  | where ValidUntil > now() and Confidence >= 65
+  | where ObservableKey has "ipv4" and isnotempty(ObservableValue)
+  | project TiIp=ObservableValue, TiId=Id, TiConfidence=Confidence;
+  let EgressFlows = materialize(
+      GCPVPCFlow
+      | where TimeGenerated > ago(2h) and ingestion_time() > ago(1h)
+      | where isnotempty(SrcIp) and isnotempty(DestIp) and SrcIp !in (InfraAllow)
+      | where ipv4_is_private(SrcIp) and isnotnull(parse_ipv4(DestIp)) and ipv4_is_private(DestIp) == false
+      | where isempty(DestGoogleServiceType) and DestPort != "123"
+      | extend BytesLong = coalesce(tolong(BytesSent), 0),
+          WorkloadName = coalesce(
+              iff(isnotempty(SrcGkeClusterName), strcat(SrcGkeClusterName, "/", SrcGkePodNamespace, "/", SrcGkePodName), ""),
+              SrcInstanceVmName,
+              "UnattributedWorkload")
+  );
+  let TiMatches = EgressFlows
+  | join kind=inner ActiveIpTi on $left.DestIp == $right.TiIp
+  | summarize FirstFlowUtc=min(TimeGenerated), FlowCount=count(), TotalBytes=sum(BytesLong)
+      by GCPProjectId=ProjectId, VpcName=SrcVpcName, SrcIp, DestIp, DestPort, WorkloadName,
+         DestLocationCountry, TiId, TiConfidence
+  | project TimeGenerated=FirstFlowUtc, GCPProjectId, VpcName, SourceIpAddress=SrcIp, DestinationIp=DestIp,
+      DestPort, WorkloadName, DestCountry=coalesce(DestLocationCountry, "Unknown"),
+      DetectionPattern="ThreatIntelMatchedEgress", MetricSummary=strcat("TiConfidence:", tostring(TiConfidence), " Bytes:", tostring(TotalBytes)),
+      TiId;
+  let PeriodicBeacons = EgressFlows
+  | summarize BinBytes=sum(BytesLong) by GCPProjectId=ProjectId, VpcName=SrcVpcName, SrcIp, DestIp, DestPort,
+      WorkloadName, DestLocationCountry, Bin5m=bin(TimeGenerated, 5m)
+  | summarize FirstFlowUtc=min(Bin5m), ActiveBins=count(), AvgBinBytes=avg(todouble(BinBytes)),
+      StdevBinBytes=stdev(todouble(BinBytes))
+      by GCPProjectId, VpcName, SrcIp, DestIp, DestPort, WorkloadName, DestLocationCountry
+  | extend CoeffVar = iff(AvgBinBytes > 0.0, StdevBinBytes / AvgBinBytes, 99.0)
+  | where ActiveBins >= 12 and CoeffVar <= 0.25 and AvgBinBytes between (64.0 .. 65536.0)
+  | project TimeGenerated=FirstFlowUtc, GCPProjectId, VpcName, SourceIpAddress=SrcIp, DestinationIp=DestIp,
+      DestPort, WorkloadName, DestCountry=coalesce(DestLocationCountry, "Unknown"),
+      DetectionPattern="LowJitterPeriodicEgressBeacon",
+      MetricSummary=strcat("Bins:", tostring(ActiveBins), " CoV:", tostring(round(CoeffVar, 2))),
+      TiId="BehavioralBeacon";
+  union TiMatches, PeriodicBeacons
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: DestinationIp
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: WorkloadName
+customDetails:
+  GCPProjectId: GCPProjectId
+  VpcName: VpcName
+  SourceWorkloadIp: SourceIpAddress
+  DestPort: DestPort
+  DestCountry: DestCountry
+  DetectionPattern: DetectionPattern
+  MetricSummary: MetricSummary
+  TiIndicatorId: TiId
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByEntities: [IP, Host]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

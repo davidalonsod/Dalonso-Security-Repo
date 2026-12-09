@@ -1,0 +1,102 @@
+id: a101d007-84c1-4b21-9c01-1a7c4e000007
+name: GCP Cross-Cloud G07 - Simultaneous AzureActivity ARM & GCP Control-Plane Privileged Mutations
+description: |
+  REVIEW ONLY. Correlates Azure Resource Manager privileged operations in AzureActivity (RBAC role
+  assignments, elevateAccess, VM runCommand, AKS admin credential listing, Key Vault policy writes)
+  with high-risk Google Cloud control-plane mutations in GCPAuditLogs (SetIamPolicy, SSH/startup-script
+  metadata injection, SA token minting, Secret Manager reads) performed by the same federated principal
+  or the same external source IP within 45 minutes. Zero overlap with native Sentinel multi-cloud rules.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: AzureActivity
+    dataTypes: [AzureActivity]
+queryFrequency: 15m
+queryPeriod: 2h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [PrivilegeEscalation, Persistence, LateralMovement]
+relevantTechniques: [T1078.004, T1098, T1550]
+query: |
+  // REVIEW ONLY. Exclude approved multi-cloud Terraform / GitOps runners via GCP_ApprovedAutomationPrincipals.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  let AzurePrivOps = AzureActivity
+  | where TimeGenerated > ago(2h)
+  | where CategoryValue == "Administrative" and ActivityStatusValue in~ ("Succeeded", "Accept", "Accepted")
+  | where OperationNameValue has_any (
+      "Microsoft.Authorization/roleAssignments/write",
+      "Microsoft.Authorization/elevateAccess/action",
+      "Microsoft.Compute/virtualMachines/runCommand/action",
+      "Microsoft.Compute/virtualMachines/extensions/write",
+      "Microsoft.KeyVault/vaults/write",
+      "Microsoft.KeyVault/vaults/accessPolicies/write",
+      "Microsoft.ContainerService/managedClusters/listClusterAdminCredential/action",
+      "Microsoft.Storage/storageAccounts/listKeys/action")
+  | extend AzureCaller = tolower(Caller),
+      AzureIp = CallerIpAddress
+  | where isnotempty(AzureCaller) and AzureCaller !in (ApprovedAuto)
+  | project AzTime=TimeGenerated, AzIngest=ingestion_time(), AzureSubscriptionId=SubscriptionId,
+      ResourceGroup, AzureCaller, AzureIp, AzOperation=OperationNameValue, AzResource=_ResourceId;
+  let GcpPrivOps = GCPAuditLogs
+  | where TimeGenerated > ago(2h) and tostring(Status.code) in ("", "0", "OK", "200")
+  | where (ServiceName in ("iam.googleapis.com", "cloudresourcemanager.googleapis.com") and MethodName has_any ("SetIamPolicy", "CreateRole", "UpdateRole", "CreateServiceAccountKey"))
+      or (ServiceName == "iamcredentials.googleapis.com" and MethodName has_any ("GenerateAccessToken", "GenerateIdToken"))
+      or (ServiceName == "compute.googleapis.com" and MethodName has_any ("setMetadata", "setCommonInstanceMetadata"))
+      or (ServiceName == "secretmanager.googleapis.com" and MethodName has "AccessSecretVersion")
+  | extend GcpActor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      GcpIp = tostring(RequestMetadata.callerIp)
+  | where isnotempty(GcpActor) and GcpActor !in (ApprovedAuto)
+  | project GcpTime=TimeGenerated, GcpIngest=ingestion_time(), GCPProjectId=ProjectId,
+      GcpActor, GcpIp, GcpMethod=strcat(ServiceName, ":", MethodName), GcpResource=GCPResourceName;
+  let ActorMatches = AzurePrivOps
+  | join kind=inner GcpPrivOps on $left.AzureCaller == $right.GcpActor
+  | where abs(datetime_diff('minute', AzTime, GcpTime)) <= 45
+  | extend PivotType = "SameIdentityAcrossAzureAndGcp";
+  let IpMatches = AzurePrivOps
+  | where isnotempty(AzureIp) and isnotnull(parse_ipv4(AzureIp)) and ipv4_is_private(AzureIp) == false
+  | join kind=inner (GcpPrivOps | where isnotempty(GcpIp) and GcpIp !in ("private", "gce-internal-ip")) on $left.AzureIp == $right.GcpIp
+  | where abs(datetime_diff('minute', AzTime, GcpTime)) <= 45
+  | extend PivotType = "SameExternalIpAcrossAzureAndGcp";
+  union ActorMatches, IpMatches
+  | extend CorrelationIngest = max_of(AzIngest, GcpIngest)
+  | where CorrelationIngest > ago(15m)
+  | summarize FirstTime=min(min_of(AzTime, GcpTime)), AzOps=make_set(AzOperation, 8), AzResources=make_set(AzResource, 6),
+      GcpOps=make_set(GcpMethod, 8), GcpResources=make_set(GcpResource, 6)
+      by AzureSubscriptionId, GCPProjectId, AzureCaller, GcpActor,
+         SourceIpAddress=coalesce(iff(isnotempty(GcpIp) and GcpIp != "private", GcpIp, ""), AzureIp), PivotType
+  | extend AzOpSummary=tostring(AzOps), GcpOpSummary=tostring(GcpOps),
+      TargetSummary=strcat("AZ:", tostring(AzResources), " | GCP:", tostring(GcpResources))
+  | project TimeGenerated=FirstTime, AzureSubscriptionId, GCPProjectId, AzureCaller, GcpActor,
+      SourceIpAddress, PivotType, AzOpSummary, GcpOpSummary, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: GcpActor
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  AzureSubscription: AzureSubscriptionId
+  GCPProjectId: GCPProjectId
+  AzureCaller: AzureCaller
+  PivotType: PivotType
+  AzureOperations: AzOpSummary
+  GcpOperations: GcpOpSummary
+  Targets: TargetSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account, IP]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

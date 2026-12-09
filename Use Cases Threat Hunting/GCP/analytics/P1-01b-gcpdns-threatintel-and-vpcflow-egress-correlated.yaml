@@ -1,0 +1,93 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P1-01b - Cloud DNS Threat-Intel Domain Lookup Correlated with GCPVPCFlow Egress
+description: |
+  REVIEW ONLY. Matches GCPDNS queries against active high-confidence domain indicators in
+  ThreatIntelIndicators and correlates resolved DNS answer IPs (Rdata) against GCPVPCFlow outbound
+  sessions from the same SourceIP, separating blocked/sinkholed lookups from active C2 traffic.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPDNSDataConnector
+    dataTypes: [GCPDNS]
+  - connectorId: GCPVPCFlowLogsDefinition
+    dataTypes: [GCPVPCFlow]
+  - connectorId: ThreatIntelligence
+    dataTypes: [ThreatIntelIndicators]
+queryFrequency: 1h
+queryPeriod: 14d
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [CommandAndControl]
+relevantTechniques: [T1071.004]
+query: |
+  // REVIEW ONLY. Validate GCPDNS, ThreatIntelIndicators, and GCPVPCFlow schemas first.
+  let ActiveDomainTi = ThreatIntelIndicators
+  | where TimeGenerated > ago(14d)
+  | summarize arg_max(TimeGenerated, *) by Id
+  | where IsActive == true and IsDeleted != true and Revoked != true
+  | where ValidUntil > now() and Confidence >= 60
+  | where ObservableKey has "domain" and isnotempty(ObservableValue)
+  | project TiDomain=tolower(trim_end(@"\.", ObservableValue)), TiId=Id, TiConfidence=Confidence;
+  let DnsMatches = GCPDNS
+  | where TimeGenerated > ago(2h) and ingestion_time() > ago(1h)
+  | where isnotempty(QueryName)
+  | extend CleanQname = trim_end(@"\.", tolower(QueryName))
+  | extend Labels = split(CleanQname, ".")
+  | extend LabelCount = array_length(Labels)
+  | where LabelCount >= 2
+  | extend ParentDomain = strcat(tostring(Labels[LabelCount - 2]), ".", tostring(Labels[LabelCount - 1])),
+      ThreeLabelDomain = iff(LabelCount >= 3, strcat(tostring(Labels[LabelCount - 3]), ".", tostring(Labels[LabelCount - 2]), ".", tostring(Labels[LabelCount - 1])), ""),
+      ResolvedIp = extract(@"(\d{1,3}(?:\.\d{1,3}){3})", 1, Rdata),
+      GCPProjectId = coalesce(VmProjectId, ResourceLabelsProjectId, "UnknownProject")
+  | mv-expand CandidateDomain = pack_array(CleanQname, ThreeLabelDomain, ParentDomain) to typeof(string)
+  | where isnotempty(CandidateDomain)
+  | join kind=inner ActiveDomainTi on $left.CandidateDomain == $right.TiDomain
+  | summarize FirstQueryUtc=min(TimeGenerated), QueryCount=count(), SampleQnames=make_set(CleanQname, 8),
+      ResolvedIp=take_any(ResolvedIp)
+      by GCPProjectId, SourceIP, VmInstanceName, ParentDomain=CandidateDomain, ResponseCode, TiId, TiConfidence;
+  let VpcEgress = GCPVPCFlow
+  | where TimeGenerated > ago(2h)
+  | summarize ConnectedBytes=sum(coalesce(tolong(BytesSent), 0)), DestPorts=make_set(DestPort, 8)
+      by SrcIp, ResolvedIp=DestIp;
+  DnsMatches
+  | join kind=leftouter VpcEgress on $left.SourceIP == $right.SrcIp, ResolvedIp
+  | extend ConnectionState = iff(coalesce(ConnectedBytes, 0) > 0, "ResolvedAndConnectedInGcpVpcFlow", "DnsLookupOnlyNoMatchedFlow"),
+      ConnectedBytesStr = tostring(coalesce(ConnectedBytes, 0)),
+      TiConfidenceStr = tostring(TiConfidence),
+      QueryCountStr = tostring(QueryCount)
+  | project TimeGenerated=FirstQueryUtc, GCPProjectId, SourceIpAddress=SourceIP,
+      VmInstanceName=coalesce(VmInstanceName, "UnattributedHost"), ParentDomain,
+      ResolvedIp=coalesce(ResolvedIp, ""), ResponseCode, ConnectionState, ConnectedBytesStr,
+      QueryCountStr, TiId, TiConfidenceStr
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: DNS
+    fieldMappings:
+      - identifier: DomainName
+        columnName: ParentDomain
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: VmInstanceName
+customDetails:
+  GCPProjectId: GCPProjectId
+  ResolvedIp: ResolvedIp
+  ConnectionState: ConnectionState
+  VpcEgressBytes: ConnectedBytesStr
+  QueryCount: QueryCountStr
+  TiIndicatorId: TiId
+  TiConfidence: TiConfidenceStr
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByEntities: [IP, DNS]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

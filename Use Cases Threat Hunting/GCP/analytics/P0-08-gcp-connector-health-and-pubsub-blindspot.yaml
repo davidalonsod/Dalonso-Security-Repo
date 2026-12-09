@@ -1,0 +1,107 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-08 - GCP Connector Failure, Pub/Sub Ingestion Lag & Per-Source Blind Spot
+description: |
+  REVIEW ONLY. Operational telemetry-trust rule joining GCP_SourceSlaConfig expectations against
+  SentinelHealth (DataConnector failures/warnings on GCP Pub/Sub & CCF connectors) and actual
+  per-source event freshness, P95 ingestion lag, and 24h volume drop across GCPAuditLogs, GCPIAM,
+  GoogleCloudSCC, GCPVPCFlow, GCPDNS, GCPLoadBalancerLogs_CL, GKEAudit, GCPCloudRun, GCPCloudSQL,
+  and GCPIDS. Distinguishes upstream GCP Pub/Sub backlog from Sentinel connector failure.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+  - connectorId: GoogleSCCDefinition
+    dataTypes: [GoogleCloudSCC]
+  - connectorId: GCPVPCFlowLogsDefinition
+    dataTypes: [GCPVPCFlow]
+queryFrequency: 1h
+queryPeriod: 7d
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [DefenseEvasion]
+relevantTechniques: [T1562.008]
+query: |
+  // REVIEW ONLY. Validate enabled GCP tables via D01 first and enable only expected rows in GCP_SourceSlaConfig.
+  let SlaConfig = _GetWatchlist('GCP_SourceSlaConfig')
+  | where tolower(tostring(column_ifexists("Enabled", ""))) == "true"
+  | project SourceTable=tostring(column_ifexists("SourceTable", "")),
+      ConnectorPattern=tolower(tostring(column_ifexists("ConnectorNamePattern", ""))),
+      ExpectedProjectId=tostring(column_ifexists("GCPProjectId", "")),
+      ExpectedFreshnessMin=todouble(column_ifexists("ExpectedFreshnessMinutes", "")),
+      ZeroVolumeMin=todouble(column_ifexists("ZeroVolumeAlertMinutes", "")),
+      DropPctThreshold=todouble(column_ifexists("VolumeDropPctThreshold", ""));
+  let SourceStats = union
+      (GCPAuditLogs | where TimeGenerated > ago(7d) | project SourceTable="GCPAuditLogs", TimeGenerated, Ingest=ingestion_time(), GCPProjectId=ProjectId),
+      (GCPIAM | where TimeGenerated > ago(7d) | project SourceTable="GCPIAM", TimeGenerated, Ingest=ingestion_time(), GCPProjectId=ResourceLabelsProjectId),
+      (GoogleCloudSCC | where TimeGenerated > ago(7d) | project SourceTable="GoogleCloudSCC", TimeGenerated, Ingest=ingestion_time(), GCPProjectId="*"),
+      (GCPVPCFlow | where TimeGenerated > ago(7d) | project SourceTable="GCPVPCFlow", TimeGenerated, Ingest=ingestion_time(), GCPProjectId=ProjectId),
+      (GCPDNS | where TimeGenerated > ago(7d) | project SourceTable="GCPDNS", TimeGenerated, Ingest=ingestion_time(), GCPProjectId=VmProjectId),
+      (GCPLoadBalancerLogs_CL | where TimeGenerated > ago(7d) | project SourceTable="GCPLoadBalancerLogs_CL", TimeGenerated, Ingest=ingestion_time(), GCPProjectId=ProjectId),
+      (GKEAudit | where TimeGenerated > ago(7d) | project SourceTable="GKEAudit", TimeGenerated, Ingest=ingestion_time(), GCPProjectId="*"),
+      (GCPCloudRun | where TimeGenerated > ago(7d) | project SourceTable="GCPCloudRun", TimeGenerated, Ingest=ingestion_time(), GCPProjectId=ResourceLabelsProjectId),
+      (GCPCloudSQL | where TimeGenerated > ago(7d) | project SourceTable="GCPCloudSQL", TimeGenerated, Ingest=ingestion_time(), GCPProjectId=ResourceLabelsProjectId),
+      (GCPIDS | where TimeGenerated > ago(7d) | project SourceTable="GCPIDS", TimeGenerated, Ingest=ingestion_time(), GCPProjectId=ResourceLabelsProjectId)
+  | summarize
+      LastEventUtc = max(TimeGenerated),
+      LastIngestUtc = max(Ingest),
+      Last24hEvents = countif(TimeGenerated > ago(24h)),
+      BaselineDailyAvg = todouble(countif(TimeGenerated between (ago(7d) .. ago(1d)))) / 6.0,
+      P95LagMin = round(percentile(datetime_diff('second', Ingest, TimeGenerated), 95) / 60.0, 1)
+      by SourceTable, GCPProjectId;
+  let HealthIssues = SentinelHealth
+  | where TimeGenerated > ago(2h) and SentinelResourceType == "DataConnector"
+  | where Status in ("Failure", "Warning", "Partial Success")
+  | where SentinelResourceKind has_any ("GCP", "Google") or SentinelResourceName has_any ("GCP", "Google")
+  | summarize HealthErrorCount=count(), LatestHealthStatus=take_any(Status), HealthReasons=make_set(Reason, 8)
+      by ConnectorLower=tolower(SentinelResourceName), SentinelResourceId;
+  SlaConfig
+  | join kind=leftouter SourceStats on SourceTable
+  | where ExpectedProjectId == "*" or isempty(GCPProjectId) or GCPProjectId == ExpectedProjectId
+  | extend FreshnessMin = iff(isnull(LastEventUtc), 999999.0, round(datetime_diff('second', now(), LastEventUtc) / 60.0, 1)),
+      VolumeDropPct = iff(coalesce(BaselineDailyAvg, 0.0) >= 100.0, round(100.0 * (BaselineDailyAvg - todouble(coalesce(Last24hEvents, 0))) / BaselineDailyAvg, 1), 0.0)
+  | join kind=leftouter HealthIssues on $left.ConnectorPattern == $right.ConnectorLower
+  | extend BlindSpotType = case(
+      coalesce(HealthErrorCount, 0) > 0 and FreshnessMin > ExpectedFreshnessMin, "SentinelCcfConnectorFailureWithGap",
+      coalesce(HealthErrorCount, 0) > 0, "SentinelCcfConnectorDegradedWarning",
+      FreshnessMin > ZeroVolumeMin, "ZeroVolumeOrPubSubSinkDisconnected",
+      P95LagMin > ExpectedFreshnessMin and FreshnessMin > ExpectedFreshnessMin, "UpstreamGcpPubSubDeliveryBacklog",
+      VolumeDropPct >= coalesce(DropPctThreshold, 75.0), "SharpVolumeDropOrLogFilterDrift",
+      "")
+  | where isnotempty(BlindSpotType)
+  | extend TimeGenerated = now(),
+      EffectiveProject = coalesce(GCPProjectId, ExpectedProjectId),
+      FreshnessMinStr = tostring(FreshnessMin),
+      P95LagMinStr = tostring(coalesce(P95LagMin, 0.0)),
+      VolumeDropPctStr = tostring(VolumeDropPct),
+      HealthReasonsStr = tostring(coalesce(HealthReasons, dynamic([])))
+  | project TimeGenerated, SourceTable, GCPProjectId=EffectiveProject, BlindSpotType,
+      FreshnessMinStr, P95LagMinStr, VolumeDropPctStr, LastEventUtc, LastIngestUtc,
+      ConnectorName=ConnectorPattern, SentinelResourceId=coalesce(SentinelResourceId, ""), HealthReasonsStr
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: SourceTable
+      - identifier: CloudAppAccountId
+        columnName: GCPProjectId
+customDetails:
+  SourceTable: SourceTable
+  GCPProjectId: GCPProjectId
+  BlindSpotType: BlindSpotType
+  FreshnessMinutes: FreshnessMinStr
+  P95LagMinutes: P95LagMinStr
+  VolumeDropPct: VolumeDropPctStr
+  ConnectorName: ConnectorName
+  HealthReasons: HealthReasonsStr
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT6H
+    matchingMethod: Selected
+    groupByCustomDetails: [SourceTable, BlindSpotType]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

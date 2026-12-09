@@ -1,0 +1,96 @@
+id: a101d004-84c1-4b21-9c01-1a7c4e000004
+name: GCP Cross-Cloud G04 - AI Platform RCE (Langflow CVE-2026-0768) on Cloud Run/LB to SA Secret or Vertex Abuse
+description: |
+  REVIEW ONLY. Addresses exploitation of cloud-hosted AI development platforms on GCP (such as Langflow
+  CVE-2026-0768 /api/v1/validate/code RCE, LiteLLM, Ray, or Gradio): correlates exploit URI requests in
+  GCPCloudRun or GCPLoadBalancerLogs_CL with subsequent Default Compute or Cloud Run Service Account
+  calls to Secret Manager (AccessSecretVersion), Vertex AI (aiplatform.googleapis.com), IAM Credentials,
+  or BigQuery within 30 minutes in the same GCP Project.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPCloudRun
+    dataTypes: [GCPCloudRun]
+  - connectorId: GCPLoadBalancerLogs
+    dataTypes: [GCPLoadBalancerLogs_CL]
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 15m
+queryPeriod: 2h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [InitialAccess, Execution, CredentialAccess, Collection]
+relevantTechniques: [T1190, T1552.005, T1555.006, T1530]
+query: |
+  // REVIEW ONLY. Validate GCPCloudRun / GCPLoadBalancerLogs_CL and GCPAuditLogs Data Access coverage first.
+  let AiExploitPattern = @"(?i)(/api/v1/validate/code|/api/v1/custom_component|/api/v1/build|/api/v2/flows|/gradio_api/|/ray/jobs|/v1/key/generate)";
+  let IngressExploits = union
+      (GCPCloudRun
+      | where TimeGenerated > ago(2h)
+      | extend ReqUrl = coalesce(tostring(HttpRequest.requestUrl), JsonPayloadRequest, ""),
+          ReqStatus = toint(HttpRequest.status),
+          AttackerIp = coalesce(tostring(HttpRequest.remoteIp), PayloadrequestMetadataCallerIp, ""),
+          ReqUa = coalesce(tostring(HttpRequest.userAgent), PayloadrequestMetadatacallerSuppliedUserAgent, "")
+      | where ReqUrl matches regex AiExploitPattern and (ReqStatus between (200 .. 299) or ReqStatus == 500)
+      | project ExploitTime=TimeGenerated, ExploitIngest=ingestion_time(), GCPProjectId=ResourceLabelsProjectId,
+          WorkloadName=ResourceLabelsServiceName, AttackerIp, ReqUrl, ReqUa, IngressSource="GCPCloudRun"),
+      (GCPLoadBalancerLogs_CL
+      | where TimeGenerated > ago(2h)
+      | extend ReqStatus = toint(RequestStatus),
+          AttackerIp = coalesce(RemoteIp, PayloadRemoteIp, "")
+      | where RequestUrl matches regex AiExploitPattern and (ReqStatus between (200 .. 299) or ReqStatus == 500)
+      | project ExploitTime=TimeGenerated, ExploitIngest=ingestion_time(), GCPProjectId=ProjectId,
+          WorkloadName=BackendServiceName, AttackerIp, ReqUrl=RequestUrl, ReqUa=UserAgent, IngressSource="GCPLoadBalancerLogs_CL");
+  let PostExploitSaCalls = GCPAuditLogs
+  | where TimeGenerated > ago(2h) and tostring(Status.code) in ("", "0", "OK", "200")
+  | where PrincipalEmail endswith ".gserviceaccount.com"
+  | where ServiceName in ("secretmanager.googleapis.com", "aiplatform.googleapis.com", "iamcredentials.googleapis.com", "bigquery.googleapis.com", "storage.googleapis.com")
+  | where MethodName has_any ("AccessSecretVersion", "GenerateAccessToken", "Predict", "GenerateContent", "StreamGenerateContent", "InsertJob", "storage.objects.get")
+  | project SaTime=TimeGenerated, SaIngest=ingestion_time(), GCPProjectId=ProjectId,
+      ServiceAccount=tolower(PrincipalEmail), ServiceName, MethodName, GCPResourceName,
+      SaCallerIp=tostring(RequestMetadata.callerIp), SaUa=tostring(RequestMetadata.callerSuppliedUserAgent);
+  IngressExploits
+  | where isnotempty(GCPProjectId)
+  | join kind=inner PostExploitSaCalls on GCPProjectId
+  | where SaTime between (ExploitTime .. (ExploitTime + 30m))
+  | extend CorrelationIngest = max_of(ExploitIngest, SaIngest)
+  | where CorrelationIngest > ago(15m)
+  | summarize FirstSaTime=min(SaTime), PostExploitApis=make_set(strcat(ServiceName, ":", MethodName), 10),
+      AccessedResources=make_set(GCPResourceName, 10), SampleExploitUrl=take_any(ReqUrl), AttackerUa=take_any(ReqUa)
+      by GCPProjectId, WorkloadName, IngressSource, AttackerIp, ServiceAccount, SaCallerIp
+  | extend ApiSummary = tostring(PostExploitApis), ResourceSummary = tostring(AccessedResources)
+  | project TimeGenerated=FirstSaTime, GCPProjectId, WorkloadName, IngressSource,
+      SourceIpAddress=AttackerIp, ServiceAccount, SaCallerIp, SampleExploitUrl, AttackerUa, ApiSummary, ResourceSummary
+entityMappings:
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ServiceAccount
+  - entityType: CloudApplication
+    fieldMappings:
+      - identifier: Name
+        columnName: WorkloadName
+customDetails:
+  GCPProjectId: GCPProjectId
+  IngressSource: IngressSource
+  WorkloadName: WorkloadName
+  ExploitUrl: SampleExploitUrl
+  SaCallerIp: SaCallerIp
+  PostExploitApis: ApiSummary
+  AccessedResources: ResourceSummary
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId, WorkloadName]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled

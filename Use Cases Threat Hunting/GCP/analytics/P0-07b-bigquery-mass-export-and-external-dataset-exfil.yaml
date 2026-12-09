@@ -1,0 +1,93 @@
+id: REPLACE_WITH_RULE_GUID
+name: GCP SecOps P0-07b - BigQuery Table Export, External Dataset ACL & Bulk Data Exfiltration
+description: |
+  REVIEW ONLY. Native Sentinel content ships BigQuery playbooks only (zero BigQuery Analytic Rules).
+  Detects BigQuery table extract/export jobs to Cloud Storage (destinationUris), dataset IAM/ACL
+  sharing with external domains or allAuthenticatedUsers, remote connection exfiltration, or bulk
+  tabledata.list reads on sensitive datasets in GCP_SensitiveAssets.
+severity: High
+requiredDataConnectors:
+  - connectorId: GCPAuditLogsDefinition
+    dataTypes: [GCPAuditLogs]
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics: [Collection, Exfiltration]
+relevantTechniques: [T1530, T1537]
+query: |
+  // REVIEW ONLY. BigQuery Audit Logs (bigquery.googleapis.com / bigquerydatatransfer.googleapis.com) are ingested via GCPAuditLogs.
+  let ApprovedAuto = _GetWatchlist('GCP_ApprovedAutomationPrincipals')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+  | project tolower(tostring(column_ifexists("PrincipalPattern", "")));
+  let SensitiveDatasets = _GetWatchlist('GCP_SensitiveAssets')
+  | where tolower(tostring(column_ifexists("Verified", ""))) == "true" and tostring(column_ifexists("AssetCategory", "")) == "BigQueryDataset"
+  | project GCPProjectId=tostring(column_ifexists("GCPProjectId", "")),
+      DatasetPattern=tolower(tostring(column_ifexists("AssetNamePattern", ""))),
+      ExpectedReadersRegex=tostring(column_ifexists("ExpectedReadersRegex", ""));
+  GCPAuditLogs
+  | where TimeGenerated > ago(1h) and ingestion_time() > ago(15m)
+  | where ServiceName in ("bigquery.googleapis.com", "bigquerydatatransfer.googleapis.com", "bigquerydatapolicy.googleapis.com")
+      or LogName has "cloudaudit.googleapis.com%2Fpolicy" or LogName has "cloudaudit.googleapis.com/policy"
+  | extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+      CallerIp = tostring(RequestMetadata.callerIp),
+      CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+      ReqText = tostring(Request),
+      SvcDataText = tostring(ServiceData),
+      MetaText = tostring(Metadata)
+  | where ActorEmail !in (ApprovedAuto)
+  | extend ExfilPattern = case(
+      MetaText has "VpcServiceControlAuditMetadata" or StatusMessage has "VPC Service Controls", "VpcServiceControlsPerimeterViolation",
+      (ReqText has "extract" and ReqText has "destinationUris") or (SvcDataText has "jobInsertRequest" and SvcDataText has "extract"), "BigQueryTableExtractToGcs",
+      ReqText has_any ("GOOGLE_DRIVE", "drive.google.com") or SvcDataText has "GOOGLE_DRIVE", "BigQueryGoogleDriveExportOrExternalTable",
+      (ReqText has "copy" or SvcDataText has "tableCopyJob") and CallerIp !in ("private", "gce-internal-ip", ""), "BigQueryExternalOrCrossProjectTableCopy",
+      MethodName has_any ("DatasetService.PatchDataset", "DatasetService.UpdateDataset", "SetIamPolicy") and (ReqText has_any ("allAuthenticatedUsers", "allUsers", "@gmail.com") or SvcDataText has_any ("allAuthenticatedUsers", "allUsers", "@gmail.com")), "BigQueryPublicOrExternalDatasetShare",
+      ServiceName == "bigquerydatapolicy.googleapis.com" and MethodName has_any ("DeleteDataPolicy", "UpdateDataPolicy"), "BigQueryColumnMaskingPolicyWeakened",
+      MethodName has "TableDataService.List" and CallerIp !in ("private", "gce-internal-ip", ""), "ExternalIpBigQueryTableDataList",
+      "")
+  | join kind=leftouter SensitiveDatasets on $left.ProjectId == $right.GCPProjectId
+  | extend AllowedReadersClean = replace_string(replace_string(replace_string(replace_string(replace_string(tolower(ExpectedReadersRegex), "\\", ""), "^", ""), "$", ""), "(", ""), ")", "")
+  | mv-apply AllowedTok = split(AllowedReadersClean, "|") to typeof(string) on (
+      extend TokClean = trim(" .*", AllowedTok)
+      | summarize IsAllowedReader = countif(isnotempty(TokClean) and ActorEmail contains TokClean) > 0
+  )
+  | extend UnauthorizedSensitiveRead = isnotempty(DatasetPattern) and tolower(GCPResourceName) contains DatasetPattern
+      and isnotempty(ExpectedReadersRegex) and not(IsAllowedReader)
+  | where isnotempty(ExfilPattern) or UnauthorizedSensitiveRead
+  | extend EffectiveSignal = iff(isnotempty(ExfilPattern), ExfilPattern, "UnauthorizedSensitiveDatasetAccess")
+  | summarize FirstSeenUtc=min(TimeGenerated), EventCount=count(), Signals=make_set(EffectiveSignal, 6),
+      Methods=make_set(MethodName, 6), Targets=make_set(GCPResourceName, 10)
+      by GCPProjectId=ProjectId, ActorEmail, CallerIp, CallerUa
+  | extend SignalSummary=tostring(Signals), MethodSummary=tostring(Methods), TargetSummary=tostring(Targets),
+      EventCountStr=tostring(EventCount)
+  | project TimeGenerated=FirstSeenUtc, GCPProjectId, ActorEmail, SourceIpAddress=CallerIp,
+      CallerUa, SignalSummary, EventCountStr, MethodSummary, TargetSummary
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: FullName
+        columnName: ActorEmail
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: SourceIpAddress
+customDetails:
+  GCPProjectId: GCPProjectId
+  ExfilSignals: SignalSummary
+  EventCount: EventCountStr
+  Methods: MethodSummary
+  TargetDatasets: TargetSummary
+  CallerUserAgent: CallerUa
+incidentConfiguration:
+  createIncident: true
+  groupingConfiguration:
+    enabled: true
+    reopenClosedIncident: true
+    lookbackDuration: PT4H
+    matchingMethod: Selected
+    groupByEntities: [Account]
+    groupByCustomDetails: [GCPProjectId]
+eventGroupingSettings:
+  aggregationKind: AlertPerResult
+version: 1.0.0
+kind: Scheduled
