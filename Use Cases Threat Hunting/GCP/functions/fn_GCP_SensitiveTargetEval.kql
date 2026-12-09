@@ -1,0 +1,36 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Function fn_GCP_SensitiveTargetEval(Lookback:timespan = 24h)
+// Evaluates privileged IAM bindings, SetIamPolicy deltas, SA impersonation, KMS/Secret Manager, and joins GCP_SensitiveRolesAndPermissions.
+let Lookback = 24h;
+let SensitiveCatalog = _GetWatchlist('GCP_SensitiveRolesAndPermissions')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project CatalogPattern=tolower(tostring(column_ifexists("RoleOrPermissionPattern", ""))),
+    CatalogRiskTier=tostring(column_ifexists("RiskTier", "")),
+    EscalationPath=tostring(column_ifexists("EscalationPath", ""));
+GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| where ServiceName in ("iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com", "cloudresourcemanager.googleapis.com", "orgpolicy.googleapis.com", "secretmanager.googleapis.com", "cloudkms.googleapis.com", "logging.googleapis.com")
+| extend BindingDeltas = tostring(ServiceData.policyDelta.bindingDeltas),
+    RequestText = tostring(Request),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUserAgent = tostring(RequestMetadata.callerSuppliedUserAgent),
+    PrincipalEmailNorm = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), ""))
+| extend BuiltInSensitivity = case(
+    BindingDeltas has_any ("roles/owner", "roles/editor", "roles/resourcemanager.organizationAdmin", "roles/iam.securityAdmin", "roles/iam.organizationRoleAdmin", "roles/billing.admin"), "CriticalAdminRoleGrant",
+    BindingDeltas has_any ("roles/iam.serviceAccountTokenCreator", "roles/iam.serviceAccountUser", "roles/iam.serviceAccountKeyAdmin", "roles/iam.workloadIdentityUser", "roles/cloudfunctions.developer", "roles/run.admin", "roles/dataproc.editor", "roles/composer.worker"), "HighPrivEscRoleGrant",
+    BindingDeltas has_any ("allUsers", "allAuthenticatedUsers"), "PublicAnonymousExposureGrant",
+    MethodName has_any ("GenerateAccessToken", "GenerateIdToken", "SignBlob", "SignJwt"), "ServiceAccountTokenMinting",
+    ServiceName == "logging.googleapis.com" and MethodName has_any ("DeleteSink", "UpdateSink", "CreateExclusion", "UpdateExclusion"), "LoggingDefenseEvasion",
+    ServiceName == "secretmanager.googleapis.com" and MethodName has "AccessSecretVersion", "SecretPayloadRead",
+    "StandardSensitiveApi")
+| extend LookupKey = case(
+    BindingDeltas has "roles/owner", "roles/owner",
+    BindingDeltas has "roles/iam.serviceAccountTokenCreator", "roles/iam.serviceAccountTokenCreator",
+    tolower(MethodName))
+| join kind=leftouter SensitiveCatalog on $left.LookupKey == $right.CatalogPattern
+| extend EffectiveRiskTier = coalesce(CatalogRiskTier, iff(BuiltInSensitivity startswith "Critical", "Critical", "High"))
+| project TimeGenerated, InsertId, GCPProjectId=ProjectId, ServiceName, MethodName,
+    PrincipalEmail=PrincipalEmailNorm, CallerIp, CallerUserAgent, GCPResourceType, GCPResourceName,
+    BuiltInSensitivity, EffectiveRiskTier, EscalationPath=coalesce(EscalationPath, BuiltInSensitivity),
+    BindingDeltas, RequestText, StatusCode=tostring(Status.code)
+| take 100

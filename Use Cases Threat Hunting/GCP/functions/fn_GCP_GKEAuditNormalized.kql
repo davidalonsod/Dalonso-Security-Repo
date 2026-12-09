@@ -1,0 +1,24 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Function fn_GCP_GKEAuditNormalized(Lookback:timespan = 24h)
+// Normalizes GKEAudit ProtoPayload and JsonPayload Kubernetes audit fields across GKE Standard and Autopilot clusters.
+let Lookback = 24h;
+GKEAudit
+| where TimeGenerated > ago(Lookback)
+| extend GCPProjectId = coalesce(tostring(Labels["project_id"]), extract(@"projects/([^/]+)/", 1, logName), ""),
+    ClusterName = coalesce(tostring(Labels["cluster_name"]), extract(@"clusters/([^/]+)", 1, tostring(ProtoPayload.resourceName)), "UnknownCluster"),
+    Location = coalesce(tostring(Labels["location"]), "unknown"),
+    MethodOrVerb = coalesce(tostring(ProtoPayload.methodName), tostring(JsonPayload.verb), ""),
+    ResourcePath = coalesce(tostring(ProtoPayload.resourceName), tostring(JsonPayload.objectRef.resource), ""),
+    Subresource = tostring(JsonPayload.objectRef.subresource),
+    Namespace = coalesce(tostring(JsonPayload.objectRef.namespace), extract(@"namespaces/([^/]+)", 1, tostring(ProtoPayload.resourceName)), ""),
+    PodOrObjectName = coalesce(tostring(JsonPayload.objectRef.name), extract(@"pods/([^/]+)", 1, tostring(ProtoPayload.resourceName)), ""),
+    PrincipalEmail = tolower(coalesce(tostring(ProtoPayload.authenticationInfo.principalEmail), tostring(JsonPayload.user.username), "")),
+    CallerIp = coalesce(tostring(ProtoPayload.requestMetadata.callerIp), tostring(JsonPayload.sourceIPs[0]), ""),
+    CallerUserAgent = coalesce(tostring(ProtoPayload.requestMetadata.callerSuppliedUserAgent), tostring(JsonPayload.userAgent), ""),
+    RequestText = coalesce(tostring(ProtoPayload.request), tostring(JsonPayload.requestObject), ""),
+    StatusCode = coalesce(tostring(ProtoPayload.status.code), tostring(JsonPayload.responseStatus.code), "0")
+| extend IsSystemController = PrincipalEmail startswith "system:" and PrincipalEmail != "system:anonymous"
+| project TimeGenerated, InsertId, GCPProjectId, ClusterName, Location, MethodOrVerb, ResourcePath,
+    Subresource, Namespace, PodOrObjectName, PrincipalEmail, IsSystemController, CallerIp,
+    CallerUserAgent, StatusCode, Severity, RequestText
+| take 100

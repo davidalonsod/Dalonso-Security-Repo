@@ -1,0 +1,27 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Function fn_GCP_EdgeWafNormalized(Lookback:timespan = 24h)
+// Unifies GCPLoadBalancerLogs_CL and GCPCDN HTTP/S request and Cloud Armor Security Policy enforcement fields.
+let Lookback = 24h;
+let LbLogs = GCPLoadBalancerLogs_CL
+| where TimeGenerated > ago(Lookback)
+| extend PolicyName = coalesce(tostring(EnforcedSecurityPolicy.name), tostring(EnforcedEdgeSecurityPolicy.name), ""),
+    PolicyOutcome = toupper(coalesce(tostring(EnforcedSecurityPolicy.outcome), tostring(EnforcedEdgeSecurityPolicy.outcome), "NO_POLICY")),
+    ConfiguredAction = coalesce(tostring(EnforcedSecurityPolicy.configuredAction), tostring(EnforcedEdgeSecurityPolicy.configuredAction), ""),
+    MatchedFieldValue = tostring(EnforcedSecurityPolicy.preconfiguredExprIds),
+    ClientIp = coalesce(RemoteIp, PayloadRemoteIp, "")
+| project TimeGenerated, SourceTable="GCPLoadBalancerLogs_CL", InsertId, GCPProjectId=ProjectId,
+    BackendServiceName, UrlMapName, Zone, ClientIp, RequestMethod, RequestUrl,
+    HttpStatus=toint(RequestStatus), UserAgent, StatusDetails, PolicyName, PolicyOutcome,
+    ConfiguredAction, MatchedFieldValue;
+let CdnLogs = GCPCDN
+| where TimeGenerated > ago(Lookback)
+| extend ClientIp = coalesce(HttpRequestRemoteIP, RemoteIP, RequestMetadataCallerIP, ""),
+    PolicyOutcome = toupper(coalesce(EnforcedEdgeSecurityPolicyOutcome, "NO_POLICY"))
+| project TimeGenerated, SourceTable="GCPCDN", InsertId=InsertID, GCPProjectId=ResourceLabelsProjectID,
+    BackendServiceName=ResourceLabelsBackendServiceName, UrlMapName=ResourceLabelsUrlMapName,
+    Zone=ResourceLabelsZone, ClientIp, RequestMethod=HttpRequestRequestMethod,
+    RequestUrl=HttpRequestRequestUrl, HttpStatus=toint(HttpRequestStatus),
+    UserAgent=HttpRequestUserAgent, StatusDetails, PolicyName=EnforcedEdgeSecurityPolicyName,
+    PolicyOutcome, ConfiguredAction=EnforcedEdgeSecurityPolicyConfiguredAction, MatchedFieldValue="";
+union LbLogs, CdnLogs
+| take 100

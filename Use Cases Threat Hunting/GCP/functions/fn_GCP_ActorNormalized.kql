@@ -1,0 +1,47 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Function fn_GCP_ActorNormalized(Lookback:timespan = 24h)
+// Normalizes GCPAuditLogs + GCPIAM caller email, Workload/Workforce Identity Federation subject, SA delegation chain, IP, UA, and ProjectId.
+let Lookback = 24h;
+let AuditEvents = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend PrincipalEmailNorm = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    PrincipalSubject = coalesce(tostring(AuthenticationInfo.principalSubject), ""),
+    MappedPrincipal = coalesce(tostring(Metadata.mapped_principal), ""),
+    ServiceAccountKeyName = tostring(AuthenticationInfo.serviceAccountKeyName),
+    DelegationChain = tostring(AuthenticationInfo.serviceAccountDelegationInfo),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUserAgent = tostring(RequestMetadata.callerSuppliedUserAgent),
+    StatusCode = tostring(Status.code),
+    Location = coalesce(tostring(ResourceLocation.currentLocations[0]), "global")
+| project TimeGenerated, SourceTable="GCPAuditLogs", InsertId, GCPProjectId=ProjectId, Location,
+    ServiceName, MethodName, GCPResourceType, GCPResourceName, PrincipalEmail=PrincipalEmailNorm,
+    PrincipalSubject, MappedPrincipal, ServiceAccountKeyName, DelegationChain, CallerIp, CallerUserAgent,
+    StatusCode, StatusMessage, Severity;
+let IamCcfEvents = GCPIAM
+| where TimeGenerated > ago(Lookback)
+| extend PrincipalEmailNorm = tolower(AuthInfoPrincipalEmail),
+    PrincipalSubject = coalesce(AuthInfoPrincipalSubject, AuthenticationInfoPrincipalSubject, ""),
+    MappedPrincipal = coalesce(MetadataMappedPrincipal, ""),
+    DelegationChain = coalesce(AuthInfoServiceAccountDelegationInfo, MetadataIdentityDelegationChain, "")
+| project TimeGenerated, SourceTable="GCPIAM", InsertId, GCPProjectId=ResourceLabelsProjectId,
+    Location=ResourceLabelsLocation, ServiceName, MethodName, GCPResourceType, GCPResourceName,
+    PrincipalEmail=PrincipalEmailNorm, PrincipalSubject, MappedPrincipal, ServiceAccountKeyName="", DelegationChain,
+    CallerIp=RequestMetadataCallerIp, CallerUserAgent=RequestMetadataCallerSuppliedUserAgent,
+    StatusCode, StatusMessage, Severity;
+union AuditEvents, IamCcfEvents
+| summarize arg_max(TimeGenerated, *) by InsertId, SourceTable
+| extend IdentityKind = case(
+    PrincipalSubject startswith "principal://iam.googleapis.com/projects/" and PrincipalSubject has "/workloadIdentityPools/", "WorkloadIdentityFederation",
+    PrincipalSubject startswith "principal://iam.googleapis.com/locations/global/workforcePools/", "WorkforceIdentityFederation",
+    PrincipalEmail endswith ".gserviceaccount.com" and PrincipalEmail has "-compute@developer.gserviceaccount.com", "DefaultComputeServiceAccount",
+    PrincipalEmail endswith "@appspot.gserviceaccount.com" or PrincipalEmail endswith "@cloudbuild.gserviceaccount.com", "GoogleManagedDefaultServiceAccount",
+    PrincipalEmail endswith ".iam.gserviceaccount.com", "CustomerManagedServiceAccount",
+    PrincipalEmail endswith ".gserviceaccount.com", "GoogleSystemServiceAccount",
+    PrincipalEmail contains "@", "HumanOrFederatedUser",
+    "OtherOrUnauthenticated"),
+    IsStsExchange = (ServiceName == "sts.googleapis.com" and MethodName has "ExchangeToken"),
+    IsSuccess = StatusCode in ("", "0", "OK", "200"),
+    IsInternalGoogleCaller = CallerIp in ("private", "gce-internal-ip", "0.0.0.0", "") or PrincipalEmail endswith "@cloudservices.gserviceaccount.com",
+    HasDelegation = isnotempty(DelegationChain) and DelegationChain != "[]",
+    UsesStaticSaKey = isnotempty(ServiceAccountKeyName)
+| take 100

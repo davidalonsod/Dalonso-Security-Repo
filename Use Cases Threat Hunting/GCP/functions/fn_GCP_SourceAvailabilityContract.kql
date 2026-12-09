@@ -1,0 +1,56 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Function fn_GCP_SourceAvailabilityContract()
+// Evaluates explicit HEALTHY / DELAYED / NO_DATA_24H / NOT_CONNECTED state across every GCP and Cross-Cloud table.
+let SlaMap = _GetWatchlist('GCP_SourceSlaConfig')
+| where tolower(tostring(column_ifexists("Enabled", ""))) == "true"
+| project SourceTable=tostring(column_ifexists("SourceTable", "")),
+    CustomFreshnessMin=todouble(column_ifexists("ExpectedFreshnessMinutes", ""));
+let ExpectedCatalog = datatable(SourceTable:string, Plane:string, DefaultSlaMin:real)[
+    "GCPAuditLogs", "GCP Control & Data Plane", 30.0,
+    "GCPIAM", "GCP IAM CCF", 60.0,
+    "GoogleCloudSCC", "GCP Security Command Center", 120.0,
+    "GCPVPCFlow", "GCP Network VPC Flow", 30.0,
+    "GCPDNS", "GCP Cloud DNS", 30.0,
+    "GCPLoadBalancerLogs_CL", "GCP Cloud Armor & Load Balancer", 60.0,
+    "GCPCDN", "GCP Cloud CDN", 60.0,
+    "GKEAudit", "GCP GKE Audit", 60.0,
+    "GCPCloudRun", "GCP Cloud Run", 60.0,
+    "GCPCloudSQL", "GCP Cloud SQL & pgAudit", 60.0,
+    "GCPIDS", "GCP Cloud IDS", 120.0,
+    "SigninLogs", "Microsoft Entra ID", 30.0,
+    "AuditLogs", "Microsoft Entra Audit", 60.0,
+    "AzureActivity", "Azure ARM Activity", 60.0,
+    "BehaviorAnalytics", "Sentinel UEBA", 180.0,
+    "Anomalies", "Sentinel ML Anomalies", 360.0
+];
+let Observed = union isfuzzy=true
+    (GCPAuditLogs | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPAuditLogs"),
+    (GCPIAM | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPIAM"),
+    (GoogleCloudSCC | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GoogleCloudSCC"),
+    (GCPVPCFlow | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPVPCFlow"),
+    (GCPDNS | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPDNS"),
+    (GCPLoadBalancerLogs_CL | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPLoadBalancerLogs_CL"),
+    (GCPCDN | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPCDN"),
+    (GKEAudit | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GKEAudit"),
+    (GCPCloudRun | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPCloudRun"),
+    (GCPCloudSQL | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPCloudSQL"),
+    (GCPIDS | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="GCPIDS"),
+    (SigninLogs | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="SigninLogs"),
+    (AuditLogs | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="AuditLogs"),
+    (AzureActivity | where TimeGenerated > ago(7d) | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="AzureActivity"),
+    (BehaviorAnalytics | where TimeGenerated > ago(7d) | where EventSource =~ "GCP Audit Logs" | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="BehaviorAnalytics"),
+    (Anomalies | where TimeGenerated > ago(7d) | where AnomalyTemplateName has "GCP" | summarize Events7d=count(), Events24h=countif(TimeGenerated > ago(24h)), LastEventUtc=max(TimeGenerated) by SourceTable="Anomalies");
+ExpectedCatalog
+| join kind=leftouter Observed on SourceTable
+| join kind=leftouter SlaMap on SourceTable
+| extend EffectiveSlaMin = coalesce(CustomFreshnessMin, DefaultSlaMin),
+    Events7d = coalesce(Events7d, 0),
+    Events24h = coalesce(Events24h, 0),
+    FreshnessMin = iff(isnull(LastEventUtc), 999999.0, round(datetime_diff('second', now(), LastEventUtc) / 60.0, 1))
+| extend ContractState = case(
+    Events7d == 0, "NOT_CONNECTED",
+    Events24h == 0, "NO_DATA_24H",
+    FreshnessMin > EffectiveSlaMin, "DELAYED",
+    "HEALTHY")
+| project SourceTable, Plane, ContractState, Events24h, Events7d, LastEventUtc, FreshnessMin, EffectiveSlaMin
+| take 50

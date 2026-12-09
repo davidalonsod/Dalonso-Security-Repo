@@ -1,0 +1,30 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Function fn_GCP_SCCNormalized(Lookback:timespan = 24h)
+// Deduplicates GoogleCloudSCC findings by FindingName and extracts active state, severity, findingClass, category, exposure score, and IPs.
+let Lookback = 24h;
+GoogleCloudSCC
+| where TimeGenerated > ago(Lookback)
+| extend FindingJson = parse_json(Findings),
+    ResourceJson = parse_json(FindingsResource),
+    SourceProps = parse_json(SourceProperties)
+| extend FindingName = tostring(FindingJson.name)
+| where isnotempty(FindingName)
+| summarize arg_max(TimeGenerated, *) by FindingName
+| extend State = tostring(FindingJson.state),
+    Severity = tostring(FindingJson.severity),
+    FindingClass = coalesce(tostring(FindingJson.findingClass), "THREAT"),
+    Category = tostring(FindingJson.category),
+    ResourceName = tostring(FindingJson.resourceName),
+    GCPProjectId = coalesce(tostring(ResourceJson.projectDisplayName), extract(@"projects/([^/]+)", 1, tostring(FindingJson.resourceName)), ""),
+    PrincipalEmail = tolower(coalesce(tostring(FindingJson.access.principalEmail), tostring(SourceProps.principalEmail), "")),
+    CallerIp = coalesce(tostring(FindingJson.access.callerIp), tostring(FindingJson.connections[0].sourceIp), tostring(SourceProps.callerIp), ""),
+    DestinationIp = coalesce(tostring(FindingJson.connections[0].destinationIp), ""),
+    AttackExposureScore = todouble(FindingJson.attackExposure.score),
+    ExternalUri = tostring(FindingJson.externalUri),
+    Description = tostring(FindingJson.description),
+    EventTime = coalesce(todatetime(FindingJson.eventTime), TimeGenerated),
+    MuteState = tostring(FindingJson.mute)
+| project TimeGenerated, EventTime, FindingName, State, MuteState, Severity, FindingClass, Category,
+    GCPProjectId, ResourceName, PrincipalEmail, CallerIp, DestinationIp, AttackExposureScore,
+    ExternalUri, Description
+| take 100
