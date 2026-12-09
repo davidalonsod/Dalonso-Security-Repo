@@ -1,0 +1,27 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Discovery D09: GCP Audit Logs UEBA (BehaviorAnalytics), Sentinel Behaviors Layer & ML Anomalies Readiness Check
+// Validates Microsoft Sentinel UEBA enrichment on GCPAuditLogs (20 supported Google APIs) and all 6 GCP UEBA Anomaly templates.
+union isfuzzy=true
+    (BehaviorAnalytics
+    | where TimeGenerated > ago(14d)
+    | where EventSource =~ "GCP Audit Logs" or NativeTableName =~ "GCPAuditLogs" or EventVendor =~ "Google"
+    | summarize TotalRecords=count(), PriorityGtZero=countif(InvestigationPriority > 0), MaxScore=todouble(max(InvestigationPriority)),
+        LastSeenUtc=max(TimeGenerated), DistinctIdentities=dcount(coalesce(UserPrincipalName, ActorPrincipalName, UserName)),
+        SamplePatterns=make_set(ActivityType, 10)
+        by Layer="Classic_UEBA_BehaviorAnalytics"),
+    (Anomalies
+    | where TimeGenerated > ago(14d) and RuleStatus in~ ("Production", "Flighting")
+    | where AnomalyTemplateName has_any ("GCP", "Google Cloud") or Description has_any ("GCP Audit Logs", "Google Cloud")
+    | summarize TotalRecords=count(), PriorityGtZero=countif(Score > 0.5), MaxScore=round(max(Score), 3),
+        LastSeenUtc=max(TimeGenerated), DistinctIdentities=dcount(coalesce(UserPrincipalName, UserName)),
+        SamplePatterns=make_set(AnomalyTemplateName, 10)
+        by Layer="Sentinel_ML_UEBA_Anomalies"),
+    (SentinelBehaviorInfo
+    | where TimeGenerated > ago(14d)
+    | where DataSources has_any ("GCPAuditLogs", "GCP", "Google") or ServiceSource has_any ("GCP", "Google")
+    | summarize TotalRecords=count(), PriorityGtZero=count(), MaxScore=0.0,
+        LastSeenUtc=max(TimeGenerated), DistinctIdentities=dcount(AccountUpn),
+        SamplePatterns=make_set(ActionType, 10)
+        by Layer="Sentinel_Behaviors_Layer")
+| project Layer, TotalRecords, PriorityGtZero, MaxScore, DistinctIdentities, LastSeenUtc, SamplePatterns
+| order by Layer asc

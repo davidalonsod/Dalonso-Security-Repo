@@ -1,0 +1,21 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Discovery D06: GCPDNS, GCPLoadBalancerLogs_CL & GCPCDN Edge/WAF/DNS Schema Validation
+union isfuzzy=true
+    (GCPDNS
+    | where TimeGenerated > ago(24h)
+    | summarize Events=count(), LastEventUtc=max(TimeGenerated), DistinctProjects=dcount(VmProjectId),
+        SecurityPolicyMatches=countif(ResponseCode =~ "NXDOMAIN"), SampleSignals=make_set(ResponseCode, 8)
+        by SourceTable="GCPDNS"),
+    (GCPLoadBalancerLogs_CL
+    | where TimeGenerated > ago(24h)
+    | summarize Events=count(), LastEventUtc=max(TimeGenerated), DistinctProjects=dcount(ProjectId),
+        SecurityPolicyMatches=countif(isnotempty(tostring(EnforcedSecurityPolicy.name))),
+        SampleSignals=make_set(tostring(EnforcedSecurityPolicy.outcome), 6)
+        by SourceTable="GCPLoadBalancerLogs_CL"),
+    (GCPCDN
+    | where TimeGenerated > ago(24h)
+    | summarize Events=count(), LastEventUtc=max(TimeGenerated), DistinctProjects=dcount(ResourceLabelsProjectID),
+        SecurityPolicyMatches=countif(isnotempty(EnforcedEdgeSecurityPolicyName)),
+        SampleSignals=make_set(EnforcedEdgeSecurityPolicyOutcome, 6)
+        by SourceTable="GCPCDN")
+| project SourceTable, Events, LastEventUtc, DistinctProjects, SecurityPolicyMatches, SampleSignals

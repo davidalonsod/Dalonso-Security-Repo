@@ -1,0 +1,18 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Discovery D05: GCPVPCFlow & GCPIDS Network Telemetry, GKE Pod Metadata & Geo/ASN Population Check
+union isfuzzy=true
+    (GCPVPCFlow
+    | where TimeGenerated > ago(24h)
+    | summarize Events=count(), DistinctProjects=dcount(ProjectId), DistinctVpcs=dcount(SrcVpcName),
+        GkeAttributedFlows=countif(isnotempty(SrcGkeClusterName) or isnotempty(DestGkeClusterName)),
+        GeoAttributedFlows=countif(isnotempty(DestLocationCountry) or isnotempty(SrcLocationCountry)),
+        SampleDetails=make_set(DestLocationCountry, 8)
+        by SourceTable="GCPVPCFlow"),
+    (GCPIDS
+    | where TimeGenerated > ago(7d)
+    | summarize Events=count(), DistinctProjects=dcount(ResourceLabelsProjectId), DistinctVpcs=dcount(Network),
+        GkeAttributedFlows=0,
+        GeoAttributedFlows=countif(isnotempty(SourceIPAddress)),
+        SampleDetails=make_set(AlertSeverity, 6)
+        by SourceTable="GCPIDS")
+| project SourceTable, Events, DistinctProjects, DistinctVpcs, GkeAttributedFlows, GeoAttributedFlows, SampleDetails

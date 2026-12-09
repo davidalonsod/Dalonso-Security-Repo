@@ -1,0 +1,21 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Discovery D04: GoogleCloudSCC Finding Classes (THREAT vs MISCONFIGURATION/VULNERABILITY), States & Attack Exposure
+GoogleCloudSCC
+| where TimeGenerated > ago(14d)
+| extend FindingJson = parse_json(Findings)
+| extend FindingName = tostring(FindingJson.name),
+    FindingState = tostring(FindingJson.state),
+    FindingSeverity = tostring(FindingJson.severity),
+    FindingClass = coalesce(tostring(FindingJson.findingClass), "UNSPECIFIED"),
+    FindingCategory = tostring(FindingJson.category),
+    AttackExposure = todouble(FindingJson.attackExposure.score),
+    ProjectName = extract(@"projects/([^/]+)", 1, tostring(FindingJson.resourceName))
+| summarize arg_max(TimeGenerated, *) by FindingName
+| summarize
+    UniqueFindings = count(),
+    ActiveCount = countif(FindingState == "ACTIVE"),
+    MaxExposureScore = max(AttackExposure),
+    Projects = dcount(ProjectName),
+    SampleCategories = make_set(FindingCategory, 10)
+    by FindingClass, FindingSeverity
+| order by ActiveCount desc

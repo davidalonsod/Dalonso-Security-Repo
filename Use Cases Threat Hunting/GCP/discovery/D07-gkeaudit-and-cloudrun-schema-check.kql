@@ -1,0 +1,15 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Discovery D07: GKEAudit & GCPCloudRun Container, Serverless & AI Endpoint Schema Validation
+union isfuzzy=true
+    (GKEAudit
+    | where TimeGenerated > ago(7d)
+    | extend Method = coalesce(tostring(ProtoPayload.methodName), tostring(JsonPayload.verb), ""),
+        Cluster = coalesce(tostring(Labels["k8s-pod/cluster"]), extract(@"clusters/([^/]+)", 1, tostring(ProtoPayload.resourceName)), "UnknownCluster")
+    | summarize Events=count(), LastEventUtc=max(TimeGenerated), DistinctWorkloads=dcount(Cluster), SampleOperations=make_set(Method, 10)
+        by SourceTable="GKEAudit"),
+    (GCPCloudRun
+    | where TimeGenerated > ago(7d)
+    | summarize Events=count(), LastEventUtc=max(TimeGenerated), DistinctWorkloads=dcount(ResourceLabelsServiceName),
+        SampleOperations=make_set(coalesce(PayloadMethodName, tostring(HttpRequest.requestMethod), ""), 10)
+        by SourceTable="GCPCloudRun")
+| project SourceTable, Events, LastEventUtc, DistinctWorkloads, SampleOperations

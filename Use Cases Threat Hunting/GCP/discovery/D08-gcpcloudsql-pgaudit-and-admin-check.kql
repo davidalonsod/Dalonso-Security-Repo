@@ -1,0 +1,18 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Discovery D08: GCPCloudSQL Instance Management, pgAudit DDL/DML & Engine Login Log Schema Check
+GCPCloudSQL
+| where TimeGenerated > ago(7d)
+| extend LogClass = case(
+    isnotempty(RequestAuditClass) or isnotempty(RequestCommand), strcat("pgAudit:", RequestAuditClass),
+    isnotempty(MethodName), strcat("AdminOrAudit:", MethodName),
+    isnotempty(TextPayload), "EngineSessionLog",
+    "OtherCloudSql")
+| summarize
+    Events = count(),
+    LastEventUtc = max(TimeGenerated),
+    DistinctProjects = dcount(ResourceLabelsProjectId),
+    DistinctDatabases = dcount(coalesce(RequestDatabase, ResourceLabelsDatabaseId)),
+    DistinctPrincipals = dcount(coalesce(AuthInfoPrincipalEmail, RequestUser)),
+    SampleCommands = make_set(coalesce(RequestCommand, MethodName, "engine_log"), 8)
+    by LogClass
+| order by Events desc

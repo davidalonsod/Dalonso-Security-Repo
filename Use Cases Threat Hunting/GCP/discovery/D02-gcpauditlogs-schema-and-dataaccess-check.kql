@@ -1,0 +1,22 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Discovery D02: GCPAuditLogs Schema, Log Sub-Types (Admin Activity vs Data Access) & Sensitive Service Coverage
+// Verifies whether Data Access audit logs are enabled for Secret Manager, Cloud Storage, BigQuery, KMS, and Vertex AI.
+GCPAuditLogs
+| where TimeGenerated > ago(7d)
+| extend LogCategory = case(
+    LogName has "cloudaudit.googleapis.com%2Factivity" or LogName has "cloudaudit.googleapis.com/activity", "AdminActivity",
+    LogName has "cloudaudit.googleapis.com%2Fdata_access" or LogName has "cloudaudit.googleapis.com/data_access", "DataAccess",
+    LogName has "cloudaudit.googleapis.com%2Fsystem_event" or LogName has "cloudaudit.googleapis.com/system_event", "SystemEvent",
+    LogName has "cloudaudit.googleapis.com%2Fpolicy" or LogName has "cloudaudit.googleapis.com/policy", "PolicyDenied",
+    "OtherAuditLog"),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    AuthSubject = tostring(AuthenticationInfo.principalSubject)
+| summarize
+    Events = count(),
+    DistinctProjects = dcount(ProjectId),
+    DistinctPrincipals = dcount(PrincipalEmail),
+    SampleMethods = make_set(MethodName, 8),
+    NonEmptyCallerIpPct = round(100.0 * countif(isnotempty(CallerIp)) / count(), 1),
+    WifSubjectEvents = countif(isnotempty(AuthSubject))
+    by ServiceName, LogCategory
+| order by Events desc

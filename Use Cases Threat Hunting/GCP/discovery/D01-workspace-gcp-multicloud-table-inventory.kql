@@ -1,0 +1,25 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Discovery D01: Workspace GCP, Microsoft Entra ID, AzureActivity, Defender XDR & UEBA Table Inventory
+// Validates connected data sources, latest event timestamps, 24h volume, and ingestion lag across the multicloud stack.
+let Lookback = 7d;
+union isfuzzy=true
+    (GCPAuditLogs | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GCPAuditLogs", Plane="GCP Control & Data Audit"),
+    (GCPIAM | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GCPIAM", Plane="GCP IAM CCF"),
+    (GoogleCloudSCC | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GoogleCloudSCC", Plane="GCP Security Command Center"),
+    (GCPVPCFlow | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GCPVPCFlow", Plane="GCP Network VPC Flow"),
+    (GCPDNS | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GCPDNS", Plane="GCP Cloud DNS"),
+    (GCPLoadBalancerLogs_CL | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=0.0 by SourceTable="GCPLoadBalancerLogs_CL", Plane="GCP Load Balancer & Cloud Armor WAF"),
+    (GCPCDN | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GCPCDN", Plane="GCP Cloud CDN"),
+    (GKEAudit | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GKEAudit", Plane="GCP GKE Kubernetes Audit"),
+    (GCPCloudRun | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GCPCloudRun", Plane="GCP Cloud Run Serverless"),
+    (GCPCloudSQL | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GCPCloudSQL", Plane="GCP Cloud SQL & pgAudit"),
+    (GCPIDS | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="GCPIDS", Plane="GCP Cloud IDS"),
+    (SigninLogs | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="SigninLogs", Plane="Microsoft Entra Interactive Sign-In"),
+    (AADServicePrincipalSignInLogs | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="AADServicePrincipalSignInLogs", Plane="Microsoft Entra Workload Sign-In"),
+    (AuditLogs | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="AuditLogs", Plane="Microsoft Entra Directory Audit"),
+    (AzureActivity | where TimeGenerated > ago(Lookback) | summarize Events=count(), LastEventUtc=max(TimeGenerated), BilledMB=round(sum(_BilledSize) / 1048576.0, 2) by SourceTable="AzureActivity", Plane="Azure ARM Control Plane"),
+    (DeviceProcessEvents | where Timestamp > ago(Lookback) | summarize Events=count(), LastEventUtc=max(Timestamp), BilledMB=0.0 by SourceTable="DeviceProcessEvents", Plane="Microsoft Defender for Endpoint")
+| extend FreshnessMinutes = round(datetime_diff('second', now(), LastEventUtc) / 60.0, 1),
+    AvailabilityStatus = case(Events == 0, "NO_DATA_7D", datetime_diff('minute', now(), LastEventUtc) > 180, "DELAYED", "HEALTHY")
+| project SourceTable, Plane, AvailabilityStatus, Events, LastEventUtc, FreshnessMinutes, BilledMB
+| order by Plane asc, SourceTable asc
