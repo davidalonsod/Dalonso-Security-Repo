@@ -1,0 +1,25 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Summary Rule S04 -> Destination Table: GCP_VPCFlow_Rollup_5m_CL (5-minute bin)
+// Summarizes high-volume GCPVPCFlow 5-tuple traffic with Compute VM, GKE Cluster/Pod, and destination Geo/ASN context.
+GCPVPCFlow
+| where TimeGenerated > ago(15m)
+| extend BytesLong = coalesce(tolong(BytesSent), 0),
+    PacketsLong = coalesce(tolong(PacketsSent), 0),
+    DestPortLong = coalesce(tolong(DestPort), 0),
+    ProtoLong = coalesce(tolong(Protocol), 0),
+    WorkloadId = coalesce(
+        iff(isnotempty(SrcGkeClusterName), strcat("gke:", SrcGkeClusterName, "/", SrcGkePodNamespace, "/", SrcGkePodName), ""),
+        SrcInstanceVmName,
+        DestInstanceVmName,
+        "UnattributedWorkload")
+| summarize
+    FlowRecords = count(),
+    TotalBytes = sum(BytesLong),
+    TotalPackets = sum(PacketsLong),
+    DistinctDestIps = dcount(DestIp),
+    DistinctDestPorts = dcount(DestPortLong)
+    by WindowStart = bin(TimeGenerated, 5m), GCPProjectId = ProjectId, FlowLocation = Location, VpcName = SrcVpcName,
+       SubnetworkName = SrcVpcSubnetworkName, Reporter, SrcIp, DestIp, DestPort = DestPortLong,
+       Protocol = ProtoLong, WorkloadId, DestCountry = DestLocationCountry, DestAsn = DestLocationAsn,
+       DestGoogleService = DestGoogleServiceType
+| take 100

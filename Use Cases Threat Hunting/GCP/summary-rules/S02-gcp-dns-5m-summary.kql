@@ -1,0 +1,25 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Summary Rule S02 -> Destination Table: GCP_DNS_5m_CL (5-minute bin)
+// Summarizes high-volume GCPDNS queries by VM/source IP and parent domain for fast DNS tunneling & NXDOMAIN trend panels.
+GCPDNS
+| where TimeGenerated > ago(15m)
+| where isnotempty(QueryName)
+| extend CleanQname = trim_end(@"\.", tolower(QueryName))
+| extend Labels = split(CleanQname, ".")
+| extend LabelCount = array_length(Labels)
+| where LabelCount >= 2
+| extend ParentDomain = strcat(tostring(Labels[LabelCount - 2]), ".", tostring(Labels[LabelCount - 1])),
+    LeftmostLen = strlen(tostring(Labels[0])),
+    GCPProjectId = coalesce(VmProjectId, ResourceLabelsProjectId, "")
+| summarize
+    TotalQueries = count(),
+    NxDomainCount = countif(ResponseCode =~ "NXDOMAIN"),
+    ServFailCount = countif(ResponseCode =~ "SERVFAIL"),
+    DistinctSubdomains = dcount(CleanQname),
+    MaxLabelLength = max(LeftmostLen),
+    AvgLabelLength = round(avg(todouble(LeftmostLen)), 1),
+    LongLabelQueries = countif(LeftmostLen >= 32),
+    TxtOrNullQueries = countif(QueryType in~ ("TXT", "NULL")),
+    QueryTypes = make_set(QueryType, 8)
+    by WindowStart = bin(TimeGenerated, 5m), GCPProjectId, SourceNetwork, SourceIP, VmInstanceName, VmZoneName, ParentDomain
+| take 100

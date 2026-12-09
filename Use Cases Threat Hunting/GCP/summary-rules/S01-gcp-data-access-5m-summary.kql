@@ -1,0 +1,25 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Summary Rule S01 -> Destination Table: GCP_DataAccess_5m_CL (5-minute bin)
+// Summarizes high-volume GCPAuditLogs Data Access events across Secret Manager, Cloud Storage, BigQuery, KMS, and Vertex AI.
+GCPAuditLogs
+| where TimeGenerated > ago(15m)
+| where ServiceName in ("storage.googleapis.com", "bigquery.googleapis.com", "secretmanager.googleapis.com", "cloudkms.googleapis.com", "aiplatform.googleapis.com")
+| extend PrincipalEmailNorm = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    PrincipalSubject = tostring(AuthenticationInfo.principalSubject),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUserAgent = tostring(RequestMetadata.callerSuppliedUserAgent),
+    StatusCode = tostring(Status.code),
+    TargetContainer = coalesce(
+        extract(@"buckets/([^/]+)", 1, GCPResourceName),
+        extract(@"datasets/([^/]+)", 1, GCPResourceName),
+        extract(@"secrets/([^/]+)", 1, GCPResourceName),
+        GCPResourceName)
+| summarize
+    TotalEvents = count(),
+    SuccessEvents = countif(StatusCode in ("", "0", "OK", "200")),
+    DeniedEvents = countif(StatusCode !in ("", "0", "OK", "200")),
+    DistinctResources = dcount(GCPResourceName),
+    SampleResources = make_set(GCPResourceName, 10)
+    by WindowStart = bin(TimeGenerated, 5m), GCPProjectId = ProjectId, ServiceName, MethodName,
+       PrincipalEmail = PrincipalEmailNorm, PrincipalSubject, CallerIp, CallerUserAgent, TargetContainer
+| take 100

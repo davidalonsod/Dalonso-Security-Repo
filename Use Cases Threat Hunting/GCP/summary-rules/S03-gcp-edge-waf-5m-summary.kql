@@ -1,0 +1,23 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Summary Rule S03 -> Destination Table: GCP_EdgeWAF_5m_CL (5-minute bin)
+// Summarizes GCPLoadBalancerLogs_CL Cloud Armor WAF enforcement, URI segments, HTTP statuses, and client IPs.
+GCPLoadBalancerLogs_CL
+| where TimeGenerated > ago(15m)
+| extend ClientIp = coalesce(RemoteIp, PayloadRemoteIp, ""),
+    PolicyName = coalesce(tostring(EnforcedSecurityPolicy.name), tostring(EnforcedEdgeSecurityPolicy.name), "NoSecurityPolicy"),
+    PolicyOutcome = toupper(coalesce(tostring(EnforcedSecurityPolicy.outcome), tostring(EnforcedEdgeSecurityPolicy.outcome), "ACCEPT")),
+    UriPath = tostring(split(RequestUrl, "?")[0]),
+    StatusInt = toint(RequestStatus)
+| extend UriSegment = strcat("/", tostring(split(UriPath, "/")[3]))
+| summarize
+    TotalRequests = count(),
+    AllowedCount = countif(PolicyOutcome in ("ACCEPT", "ALLOW", "")),
+    DeniedCount = countif(PolicyOutcome in ("DENY", "THROTTLE", "REDIRECT")),
+    Success2xx3xxAllowed = countif(PolicyOutcome in ("ACCEPT", "ALLOW", "") and StatusInt between (200 .. 399)),
+    Error4xx5xxCount = countif(StatusInt >= 400),
+    DistinctUris = dcount(UriPath),
+    SamplePreconfiguredRules = make_set(tostring(EnforcedSecurityPolicy.preconfiguredExprIds), 8),
+    SampleUserAgents = make_set(UserAgent, 5)
+    by WindowStart = bin(TimeGenerated, 5m), GCPProjectId = ProjectId, BackendServiceName, UrlMapName,
+       Zone, ClientIp, PolicyName, PolicyOutcome, UriSegment
+| take 100
