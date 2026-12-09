@@ -1,0 +1,41 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+let ExpectedLayers = datatable(Order:int, LayerName:string, BackingTables:string, PortalSetting:string)[
+    1, "Classic UEBA — GCP Audit Logs (20 Google APIs)", "BehaviorAnalytics", "Defender Portal -> Sentinel -> UEBA -> GCP Audit Logs -> Connect",
+    2, "Sentinel ML UEBA Anomalies — GCP Audit Logs (6 Templates)", "Anomalies", "Sentinel -> Analytics -> Anomaly rules (Production / Flighting)",
+    3, "New! UEBA Behaviors Layer — GCP Audit Logs (103 Behaviors)", "SentinelBehaviorInfo / BehaviorInfo", "Defender Portal -> Sentinel -> UEBA -> New! Behaviors layer -> Enable + GCP Audit Logs",
+    4, "New! UEBA Behaviors Entities — Google Cloud Platform", "SentinelBehaviorEntities / BehaviorEntities", "Populated automatically when New! Behaviors layer processes GCPAuditLogs"
+];
+let Observed = union isfuzzy=true
+    (datatable(LayerName:string, TimeGenerated:datetime, Signal:string)[]),
+    (BehaviorAnalytics | where TimeGenerated between (Start .. End)
+     | where EventSource =~ "GCP Audit Logs" or NativeTableName =~ "GCPAuditLogs" or EventVendor =~ "Google"
+     | project LayerName="Classic UEBA — GCP Audit Logs (20 Google APIs)", TimeGenerated, Signal=coalesce(ActivityType, ActionType)),
+    (Anomalies | where TimeGenerated between (Start .. End)
+     | where AnomalyTemplateName has_any ("GCP", "Google Cloud") or Description has_any ("GCP Audit Logs", "Google Cloud")
+     | project LayerName="Sentinel ML UEBA Anomalies — GCP Audit Logs (6 Templates)", TimeGenerated, Signal=coalesce(AnomalyTemplateName, RuleName)),
+    (SentinelBehaviorInfo | where TimeGenerated between (Start .. End)
+     | where DataSources has_any ("GCP", "GCPAuditLogs", "Google") or ServiceSource has_any ("GCP", "Google") or AdditionalFields has "GCPAuditLogs"
+     | project LayerName="New! UEBA Behaviors Layer — GCP Audit Logs (103 Behaviors)", TimeGenerated, Signal=ActionType),
+    (BehaviorInfo | where TimeGenerated between (Start .. End) and ServiceSource == "Microsoft Sentinel"
+     | where DataSources has_any ("GCP", "GCPAuditLogs", "Google") or AdditionalFields has "GCPAuditLogs"
+     | project LayerName="New! UEBA Behaviors Layer — GCP Audit Logs (103 Behaviors)", TimeGenerated, Signal=ActionType),
+    (SentinelBehaviorEntities | where TimeGenerated between (Start .. End)
+     | where CloudPlatform has_any ("Google", "GCP") or DataSources has_any ("GCP", "GCPAuditLogs")
+     | project LayerName="New! UEBA Behaviors Entities — Google Cloud Platform", TimeGenerated, Signal=coalesce(CloudResourceType, EntityType))
+| summarize GcpRows=count(), DistinctPatterns=dcount(Signal), LastEventUtc=max(TimeGenerated), SamplePatterns=make_set(Signal, 8)
+    by LayerName;
+ExpectedLayers
+| join kind=leftouter Observed on LayerName
+| extend LayerStatus = iff(coalesce(GcpRows, 0) > 0, "🟢 ACTIVE: GCP behavioral records observed", "🟡 NO_ROWS_IN_WINDOW: Ingest GCPAuditLogs & connect GCP Audit Logs in UEBA + New! Behaviors layer"),
+    FreshnessMin = iff(isnull(LastEventUtc), -1.0, round(datetime_diff('second', now(), LastEventUtc) / 60.0, 1))
+| order by Order asc
+| project LayerName, LayerStatus, GcpRows=coalesce(GcpRows, long(0)), DistinctPatterns=coalesce(DistinctPatterns, long(0)),
+    LastEventUtc, FreshnessMin, BackingTables, PortalSetting, SamplePatterns
+| take 5000

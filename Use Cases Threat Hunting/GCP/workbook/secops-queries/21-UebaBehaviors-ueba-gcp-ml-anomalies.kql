@@ -1,0 +1,28 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+union isfuzzy=true
+    (datatable(TimeGenerated:datetime, RuleStatus:string, Score:real, AnomalyTemplateName:string, RuleName:string, UserPrincipalName:string, UserName:string, SourceIpAddress:string, SourceLocation:dynamic, Tactics:string, Techniques:string, Description:string, AnomalyReasons:dynamic, Entities:dynamic)[]),
+    (Anomalies | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, RuleStatus, Score=todouble(Score), AnomalyTemplateName, RuleName, UserPrincipalName, UserName, SourceIpAddress, SourceLocation=todynamic(SourceLocation), Tactics, Techniques, Description, AnomalyReasons=todynamic(AnomalyReasons), Entities=todynamic(Entities))
+| where AnomalyTemplateName has_any ("GCP", "Google Cloud")
+    or RuleName has_any ("GCP", "Google Cloud")
+    or Description has_any ("GCP Audit Logs", "Google Cloud Platform", "Google Cloud Secret Manager")
+| extend GcpAnomalyDomain = case(
+    AnomalyTemplateName has "Secret" or AnomalyTemplateName has "KMS", "🔴 GCP Secret Manager / KMS UEBA Anomaly",
+    AnomalyTemplateName has "Privileged Action", "🔴 GCP Privileged IAM Action UEBA Anomaly",
+    AnomalyTemplateName has "Login", "🟠 GCP Login Geo/ISP/UA UEBA Anomaly",
+    AnomalyTemplateName has "Resource Deployment", "🟠 GCP Resource Deployment Spike Anomaly",
+    AnomalyTemplateName has "Infrastructure Usage", "🟡 GCP Infrastructure Usage UEBA Anomaly",
+    "🟡 GCP Failed IAM Probing / Activity Anomaly"),
+    Actor = coalesce(iff(isnotempty(UserPrincipalName), UserPrincipalName, ""), UserName)
+| project TimeGenerated, GcpAnomalyDomain, RuleStatus, Score=round(Score, 2),
+    AnomalyName=coalesce(iff(isnotempty(AnomalyTemplateName), AnomalyTemplateName, ""), RuleName),
+    Actor, SourceIpAddress, SourceLocation, Tactics, Techniques, Description, AnomalyReasons, Entities
+| order by Score desc, TimeGenerated desc
+| take 5000

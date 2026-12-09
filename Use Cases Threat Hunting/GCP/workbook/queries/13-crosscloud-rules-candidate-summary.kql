@@ -1,0 +1,27 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let SeedPrincipal = tolower(trim(" ", base64_decode_tostring("{PrincipalEmail:base64}")));
+let SeedIp = trim(" ", base64_decode_tostring("{CallerIp:base64}"));
+let GcpEvents = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ServiceName:string, MethodName:string, PrincipalEmail:string)[]),
+  (GCPAuditLogs | where TimeGenerated between (Start .. End) | project TimeGenerated, ServiceName, MethodName, PrincipalEmail);
+let G01_SecretsAndTokens = toscalar(GcpEvents | where MethodName has_any ("AccessSecretVersion", "GenerateAccessToken") | count);
+let G02_EndpointHooks = toscalar(union isfuzzy=true (datatable(FileName:string)[]), (DeviceFileEvents | where Timestamp between (Start .. End) | project FileName) | where FileName in~ ("application_default_credentials.json", "credentials.db", "sitecustomize.py") or FileName endswith ".pth" | count);
+let G03_AppsScriptClicks = toscalar(union isfuzzy=true (datatable(Url:string)[]), (UrlClickEvents | where TimeGenerated between (Start .. End) | project Url) | where Url has_any ("script.google.com", "script.googleusercontent.com") | count);
+let G04_LangflowProbes = toscalar(union isfuzzy=true (datatable(RequestUrl:string)[]), (GCPLoadBalancerLogs_CL | where TimeGenerated between (Start .. End) | project RequestUrl) | where RequestUrl matches regex @"(?i)(/api/v1/validate/code|/api/v1/custom_component|/gradio_api/)" | count);
+let G07_AzurePrivOps = toscalar(union isfuzzy=true (datatable(OperationNameValue:string)[]), (AzureActivity | where TimeGenerated between (Start .. End) | project OperationNameValue) | where OperationNameValue has_any ("roleAssignments/write", "elevateAccess/action", "runCommand/action") | count);
+let G08_LogSinkTamper = toscalar(GcpEvents | where ServiceName == "logging.googleapis.com" and MethodName has_any ("DeleteSink", "UpdateSink", "CreateExclusion", "UpdateExclusion") | count);
+let G09_StsExchangeAndMint = toscalar(GcpEvents | where ServiceName in ("sts.googleapis.com", "iamcredentials.googleapis.com") and MethodName has_any ("ExchangeToken", "GenerateAccessToken") | count);
+let G10_DestructiveOrKmsDestroy = toscalar(GcpEvents | where MethodName has_any ("DestroyCryptoKeyVersion", "DeleteBackup", "backupRuns.delete") | count);
+union
+  (print RuleCode="G01", PatternDescription="Risky Entra Sign-In -> GCP Secret Manager / SA Token Minting", CandidateSignals=tolong(G01_SecretsAndTokens)),
+  (print RuleCode="G02", PatternDescription="PyPI/npm/VSX Endpoint gcloud & .pth Credential Theft Signals", CandidateSignals=tolong(G02_EndpointHooks)),
+  (print RuleCode="G03", PatternDescription="Google Apps Script Evasive Phishing Click Signals", CandidateSignals=tolong(G03_AppsScriptClicks)),
+  (print RuleCode="G04", PatternDescription="Langflow CVE-2026-0768 / AI Platform Ingress Exploit Probes", CandidateSignals=tolong(G04_LangflowProbes)),
+  (print RuleCode="G07", PatternDescription="AzureActivity Privileged ARM Operations Eligible for GCP Correlation", CandidateSignals=tolong(G07_AzurePrivOps)),
+  (print RuleCode="G08", PatternDescription="GCP Cloud Logging Sink / Exclusion Tampering Events", CandidateSignals=tolong(G08_LogSinkTamper)),
+  (print RuleCode="G09", PatternDescription="Entra SP -> GCP STS ExchangeToken -> GenerateAccessToken -> Secret Manager", CandidateSignals=tolong(G09_StsExchangeAndMint)),
+  (print RuleCode="G10", PatternDescription="Machine-Speed Workload Burst & Backup/KMS Recovery-Denial Signals", CandidateSignals=tolong(G10_DestructiveOrKmsDestroy))
+| order by CandidateSignals desc
+| take 5000

@@ -1,0 +1,24 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let SeedPrincipal = tolower(trim(" ", base64_decode_tostring("{PrincipalEmail:base64}")));
+let SeedIp = trim(" ", base64_decode_tostring("{CallerIp:base64}"));
+let MdeCreds = union isfuzzy=true
+  (datatable(Timestamp:datetime, DeviceName:string, InitiatingProcessAccountUpn:string, InitiatingProcessFileName:string, FileName:string, FolderPath:string)[]),
+  (DeviceFileEvents | where Timestamp between (Start .. End) | project Timestamp, DeviceName, InitiatingProcessAccountUpn, InitiatingProcessFileName, FileName, FolderPath)
+| where FileName in~ ("application_default_credentials.json", "credentials.db", "access_tokens.db", "google_compute_engine", "sitecustomize.py") or FileName endswith ".pth"
+| project EventTime=Timestamp, Signal="🔴 MDE_GcloudOrPthFileTouch", Actor=tolower(InitiatingProcessAccountUpn), DeviceOrSource=DeviceName, Detail=strcat(InitiatingProcessFileName, " -> ", FolderPath, "/", FileName);
+let AppsScript = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, AccountUpn:string, IPAddress:string, Url:string, ActionType:string)[]),
+  (UrlClickEvents | where TimeGenerated between (Start .. End) | project TimeGenerated, AccountUpn, IPAddress, Url, ActionType)
+| where Url has_any ("script.google.com", "script.googleusercontent.com")
+| project EventTime=TimeGenerated, Signal="🟠 SafeLinks_GoogleAppsScriptClick", Actor=tolower(AccountUpn), DeviceOrSource=IPAddress, Detail=strcat(ActionType, ": ", Url);
+let XdrAlerts = union isfuzzy=true
+  (datatable(Timestamp:datetime, AccountUpn:string, DeviceName:string, Title:string, Severity:string)[]),
+  (AlertEvidence | where Timestamp between (Start .. End) | project Timestamp, AccountUpn, DeviceName, Title, Severity)
+| where isnotempty(AccountUpn)
+| project EventTime=Timestamp, Signal=strcat("🚨 XDR_Alert_", Severity), Actor=tolower(AccountUpn), DeviceOrSource=DeviceName, Detail=Title;
+union MdeCreds, AppsScript, XdrAlerts
+| where SeedPrincipal in ("", "*") or Actor contains SeedPrincipal
+| order by EventTime desc
+| take 5000

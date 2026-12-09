@@ -1,0 +1,34 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+let Lb = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ProjectId:string, BackendServiceName:string, RemoteIp:string, RequestUrl:string, RequestStatus:string, UserAgent:string, EnforcedSecurityPolicy:dynamic, PreviewSecurityPolicy:dynamic)[]),
+  (GCPLoadBalancerLogs_CL | where TimeGenerated between (Start .. End) | project TimeGenerated, ProjectId, BackendServiceName, RemoteIp, RequestUrl, RequestStatus, UserAgent, EnforcedSecurityPolicy=todynamic(EnforcedSecurityPolicy), PreviewSecurityPolicy=todynamic(PreviewSecurityPolicy))
+| extend Outcome = toupper(coalesce(tostring(EnforcedSecurityPolicy.outcome), "ACCEPT")),
+    PreviewOut = toupper(coalesce(tostring(PreviewSecurityPolicy.outcome), "NONE")),
+    Policy = coalesce(tostring(EnforcedSecurityPolicy.name), "NoPolicy"),
+    StatusInt = toint(RequestStatus)
+| project TimeGenerated, Source="GCPLoadBalancerLogs_CL", ProjectId, Backend=BackendServiceName, ClientIp=RemoteIp, Policy, Outcome, PreviewOut, StatusInt, RequestUrl, UserAgent;
+let Cdn = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ResourceLabelsProjectID:string, ResourceLabelsBackendServiceName:string, HttpRequestRemoteIP:string, HttpRequestRequestUrl:string, HttpRequestStatus:string, HttpRequestUserAgent:string, EnforcedEdgeSecurityPolicyName:string, EnforcedEdgeSecurityPolicyOutcome:string)[]),
+  (GCPCDN | where TimeGenerated between (Start .. End) | project TimeGenerated, ResourceLabelsProjectID, ResourceLabelsBackendServiceName, HttpRequestRemoteIP, HttpRequestRequestUrl, HttpRequestStatus, HttpRequestUserAgent, EnforcedEdgeSecurityPolicyName, EnforcedEdgeSecurityPolicyOutcome)
+| project TimeGenerated, Source="GCPCDN", ProjectId=ResourceLabelsProjectID, Backend=ResourceLabelsBackendServiceName, ClientIp=HttpRequestRemoteIP, Policy=EnforcedEdgeSecurityPolicyName, Outcome=toupper(coalesce(EnforcedEdgeSecurityPolicyOutcome, "ACCEPT")), PreviewOut="NONE", StatusInt=toint(HttpRequestStatus), RequestUrl=HttpRequestRequestUrl, UserAgent=HttpRequestUserAgent;
+union Lb, Cdn
+| where isnotempty(ClientIp) and (ProjectFilter in ("", "*") or ProjectId == ProjectFilter)
+| summarize TotalRequests=count(), DeniedReqs=countif(Outcome in ("DENY", "THROTTLE")),
+    PreviewWouldDeny=countif(PreviewOut in ("DENY", "THROTTLE")),
+    Allowed2xx3xx=countif(Outcome in ("ACCEPT", "ALLOW") and StatusInt between (200 .. 399)),
+    Error4xx5xx=countif(StatusInt >= 400), SampleUrls=make_set(RequestUrl, 6), SampleUas=make_set(UserAgent, 4)
+    by Source, ProjectId, Backend, Policy, ClientIp
+| extend Assessment = case(
+    DeniedReqs >= 5 and Allowed2xx3xx >= 1, "🔴 BYPASS_CANDIDATE (Blocked + Allowed 2xx/3xx)",
+    PreviewWouldDeny > 0, "🟠 PREVIEW_ONLY_WAF_HIT (Not Enforced)",
+    DeniedReqs > 0, "🟡 BLOCKED_SCANNER",
+    "🟢 Normal Edge Traffic")
+| order by DeniedReqs desc, TotalRequests desc
+| take 5000

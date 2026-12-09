@@ -1,0 +1,25 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ProjectId:string, ServiceName:string, MethodName:string, PrincipalEmail:string, AuthenticationInfo:dynamic, RequestMetadata:dynamic, Status:dynamic)[]),
+  (GCPAuditLogs | where TimeGenerated between (Start .. End) | project TimeGenerated, ProjectId, ServiceName, MethodName, PrincipalEmail, AuthenticationInfo=todynamic(AuthenticationInfo), RequestMetadata=todynamic(RequestMetadata), Status=todynamic(Status))
+| where ProjectFilter in ("", "*") or ProjectId == ProjectFilter
+| extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    IsDenied = tostring(Status.code) !in ("", "0", "OK", "200"),
+    IsIamMut = MethodName has_any ("SetIamPolicy", "CreateServiceAccountKey", "GenerateAccessToken"),
+    IsSecret = ServiceName == "secretmanager.googleapis.com" and MethodName has "AccessSecretVersion"
+| where isnotempty(Actor)
+| summarize Events=count(), DeniedCalls=countif(IsDenied), IamOrTokenCalls=countif(IsIamMut), SecretReads=countif(IsSecret),
+    DistinctProjects=dcount(ProjectId), DistinctIps=dcount(CallerIp), SampleIps=make_set(CallerIp, 5)
+    by PrincipalEmail=Actor
+| extend RiskScore = (IamOrTokenCalls * 10) + (SecretReads * 8) + (DeniedCalls * 3) + iff(DistinctIps >= 3, 15, 0)
+| where RiskScore > 0
+| order by RiskScore desc, Events desc
+| take 5000

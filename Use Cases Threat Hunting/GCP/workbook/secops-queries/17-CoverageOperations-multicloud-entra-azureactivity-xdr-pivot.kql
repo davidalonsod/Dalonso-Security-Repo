@@ -1,0 +1,26 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+let GcpActors = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ProjectId:string, PrincipalEmail:string, AuthenticationInfo:dynamic, RequestMetadata:dynamic, MethodName:string)[]),
+  (GCPAuditLogs | where TimeGenerated between (Start .. End) | project TimeGenerated, ProjectId, PrincipalEmail, AuthenticationInfo=todynamic(AuthenticationInfo), RequestMetadata=todynamic(RequestMetadata), MethodName)
+| extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp)
+| where isnotempty(Actor) and (SelectedPrincipalFilter in ("", "*") or Actor contains tolower(SelectedPrincipalFilter))
+| summarize GcpEvents=count(), GcpProjects=make_set(ProjectId, 6), GcpIps=make_set(CallerIp, 6), GcpMethods=make_set(MethodName, 6) by Actor;
+let EntraAndAz = union isfuzzy=true
+  (datatable(Actor:string, Plane:string, Detail:string)[]),
+  (SigninLogs | where TimeGenerated between (Start .. End) | project Actor=tolower(UserPrincipalName), Plane="EntraSignin", Detail=AppDisplayName),
+  (AzureActivity | where TimeGenerated between (Start .. End) | project Actor=tolower(Caller), Plane="AzureActivity", Detail=OperationNameValue),
+  (AlertEvidence | where Timestamp between (Start .. End) | where isnotempty(AccountUpn) | project Actor=tolower(AccountUpn), Plane="DefenderXDR", Detail=Title)
+| where isnotempty(Actor)
+| summarize MsEvents=count(), MsPlanes=make_set(Plane, 4), MsDetails=make_set(Detail, 8) by Actor;
+GcpActors
+| join kind=inner EntraAndAz on Actor
+| order by MsEvents desc, GcpEvents desc
+| take 5000

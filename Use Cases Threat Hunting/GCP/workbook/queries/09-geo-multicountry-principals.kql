@@ -1,0 +1,40 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let SeedPrincipal = tolower(trim(" ", base64_decode_tostring("{PrincipalEmail:base64}")));
+let SeedIp = trim(" ", base64_decode_tostring("{CallerIp:base64}"));
+let IdentityMap = union isfuzzy=true
+  (datatable(SearchKey:string)[]),
+  (_GetWatchlist('GCP_EntraIdentityMap'))
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project GcpPrincipalEmail=tolower(tostring(column_ifexists("GcpPrincipalEmail", ""))),
+    EntraTenantId=tolower(tostring(column_ifexists("EntraTenantId", ""))),
+    EntraObjectId=tolower(tostring(column_ifexists("EntraObjectId", ""))),
+    EntraUPN=tolower(tostring(column_ifexists("EntraUPN", ""))),
+    AzureSubscriptionId=tostring(column_ifexists("AzureSubscriptionId", ""));
+union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ProjectId:string, MethodName:string, PrincipalEmail:string, AuthenticationInfo:dynamic, RequestMetadata:dynamic, Status:dynamic)[]),
+  (GCPAuditLogs | where TimeGenerated between (Start .. End)
+   | project TimeGenerated, ProjectId, MethodName, PrincipalEmail, AuthenticationInfo=todynamic(AuthenticationInfo), RequestMetadata=todynamic(RequestMetadata), Status=todynamic(Status))
+| where (ProjectFilter in ("", "*") or ProjectId == ProjectFilter)
+| extend SourceIp = tostring(RequestMetadata.callerIp),
+    GcpPrincipalEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    IsErr = tostring(Status.code) !in ("", "0", "OK", "200")
+| where isnotempty(GcpPrincipalEmail) and isnotempty(SourceIp) and isnotnull(parse_ipv4(SourceIp)) and not(ipv4_is_private(SourceIp))
+| extend Geo = geo_info_from_ip_address(SourceIp)
+| extend Country = tostring(Geo.country), City = tostring(Geo.city)
+| where isnotempty(Country)
+| summarize DistinctCountries = dcount(Country), Countries = make_set(Country, 10), Cities = make_set(City, 10),
+    DistinctIps = dcount(SourceIp), SourceIps = make_set(SourceIp, 10),
+    Events = count(), DeniedCalls = countif(IsErr), SampleMethods = make_set(MethodName, 10),
+    FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+    by GCPProjectId = ProjectId, GcpPrincipalEmail
+| where DistinctCountries >= 2
+| join kind=leftouter IdentityMap on GcpPrincipalEmail
+| extend CompromiseRisk = case(
+    DistinctCountries >= 3 or isempty(EntraObjectId), "🔴 CRITICAL - Multi-Country Unmapped / Token Replay Likely",
+    "🟠 HIGH - Multi-Country Principal Activity"),
+    BridgeState = iff(isnotempty(EntraObjectId), strcat("🟢 Verified (", EntraObjectId, ")"), "🔴 UNMAPPED PRINCIPAL")
+| project CompromiseRisk, BridgeState, GCPProjectId, GcpPrincipalEmail, DistinctCountries, Countries, Cities, DistinctIps, Events, DeniedCalls, SourceIps, SampleMethods, FirstSeen, LastSeen
+| order by DistinctCountries desc, Events desc
+| take 5000

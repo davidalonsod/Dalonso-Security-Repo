@@ -1,0 +1,27 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+let VpcHigh = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ProjectId:string, SrcIp:string, DestIp:string, DestPort:string, BytesSent:string, SrcGkeClusterName:string, SrcGkePodNamespace:string, SrcGkePodName:string, SrcInstanceVmName:string, DestLocationCountry:string, DestLocationAsn:string, DestGoogleServiceType:string)[]),
+  (GCPVPCFlow | where TimeGenerated between (Start .. End) | project TimeGenerated, ProjectId, SrcIp, DestIp, DestPort, BytesSent, SrcGkeClusterName, SrcGkePodNamespace, SrcGkePodName, SrcInstanceVmName, DestLocationCountry, DestLocationAsn, DestGoogleServiceType)
+| where (ProjectFilter in ("", "*") or ProjectId == ProjectFilter)
+    and (SelectedIpFilter in ("", "*") or SrcIp == SelectedIpFilter or DestIp == SelectedIpFilter)
+| where isnotempty(DestIp) and isnotnull(parse_ipv4(DestIp)) and not(ipv4_is_private(DestIp)) and isempty(DestGoogleServiceType)
+| extend Workload = coalesce(iff(isnotempty(SrcGkeClusterName), strcat("GKE:", SrcGkeClusterName, "/", SrcGkePodNamespace, "/", SrcGkePodName), ""), SrcInstanceVmName, SrcIp)
+| summarize Events=count(), TotalMB=round(sum(todouble(coalesce(tolong(BytesSent), long(0))))/1048576.0, 2), LastSeenUtc=max(TimeGenerated)
+    by SignalSource="GCPVPCFlow_ExternalEgress", ProjectId, Workload, SrcIp, DestIp, DestPort, Detail=strcat(DestLocationCountry, " / ASN:", DestLocationAsn)
+| where TotalMB >= 5.0;
+let IdsAlerts = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ResourceLabelsProjectId:string, AlertSeverity:string, JsonPayloadName:string, CVEs:string, SourceIPAddress:string, DestinationIPAddress:string, DestinationPort:string, Network:string)[]),
+  (GCPIDS | where TimeGenerated between (Start .. End) | project TimeGenerated, ResourceLabelsProjectId, AlertSeverity, JsonPayloadName, CVEs, SourceIPAddress, DestinationIPAddress, DestinationPort, Network)
+| where (ProjectFilter in ("", "*") or ResourceLabelsProjectId == ProjectFilter)
+| summarize Events=count(), TotalMB=0.0, LastSeenUtc=max(TimeGenerated)
+    by SignalSource=strcat("GCPIDS_", toupper(AlertSeverity)), ProjectId=ResourceLabelsProjectId, Workload=Network, SrcIp=SourceIPAddress, DestIp=DestinationIPAddress, DestPort=DestinationPort, Detail=strcat(JsonPayloadName, " CVEs:", CVEs);
+union VpcHigh, IdsAlerts
+| order by SignalSource asc, TotalMB desc
+| take 5000

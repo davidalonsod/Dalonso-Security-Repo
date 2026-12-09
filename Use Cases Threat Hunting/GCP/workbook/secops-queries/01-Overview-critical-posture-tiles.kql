@@ -1,0 +1,43 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+let SccHigh = toscalar(union isfuzzy=true
+  (datatable(TimeGenerated:datetime, Findings:dynamic)[]),
+  (GoogleCloudSCC | where TimeGenerated between (Start .. End) | project TimeGenerated, Findings=todynamic(Findings))
+| extend FName = tostring(Findings.name), State = tostring(Findings.state), Sev = toupper(tostring(Findings.severity))
+| where isnotempty(FName) | summarize arg_max(TimeGenerated, *) by FName
+| where State == "ACTIVE" and Sev in ("CRITICAL", "HIGH") | count);
+let OpenInc = toscalar(union isfuzzy=true
+  (datatable(TimeGenerated:datetime, IncidentName:string, Status:string, Title:string)[]),
+  (SecurityIncident | where TimeGenerated between (Start .. End) | project TimeGenerated, IncidentName, Status, Title)
+| summarize arg_max(TimeGenerated, *) by IncidentName
+| where Status != "Closed" and Title has_any ("GCP", "Google Cloud", "GKE", "BigQuery", "Cloud Armor", "Cloud Run") | count);
+let Audit = union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ProjectId:string, ServiceName:string, MethodName:string, RequestMetadata:dynamic, Status:dynamic)[]),
+  (GCPAuditLogs | where TimeGenerated between (Start .. End) | project TimeGenerated, ProjectId, ServiceName, MethodName, RequestMetadata=todynamic(RequestMetadata), Status=todynamic(Status))
+| where ProjectFilter in ("", "*") or ProjectId == ProjectFilter;
+let DeniedCalls = toscalar(Audit | where tostring(Status.code) !in ("", "0", "OK", "200") | count);
+let SecretReads = toscalar(Audit | where ServiceName == "secretmanager.googleapis.com" and MethodName has "AccessSecretVersion" | count);
+let ExtCountries = toscalar(Audit | extend Ip = tostring(RequestMetadata.callerIp)
+| where isnotempty(Ip) and isnotnull(parse_ipv4(Ip)) and not(ipv4_is_private(Ip))
+| extend C = tostring(geo_info_from_ip_address(Ip).country) | where isnotempty(C) | summarize dcount(C));
+let UebaHits = toscalar(union isfuzzy=true
+  (datatable(TimeGenerated:datetime)[]),
+  (BehaviorAnalytics | where TimeGenerated between (Start .. End) and (EventSource =~ "GCP Audit Logs" or NativeTableName =~ "GCPAuditLogs") and InvestigationPriority > 0 | project TimeGenerated),
+  (Anomalies | where TimeGenerated between (Start .. End) and AnomalyTemplateName has "GCP" | project TimeGenerated)
+| count);
+print
+  M1 = "🔴 Active High/Crit SCC", V1 = SccHigh,
+  M2 = "🚨 Open GCP Incidents", V2 = OpenInc,
+  M3 = "❌ Denied GCP API Calls", V3 = DeniedCalls,
+  M4 = "🔑 Secret Manager Reads", V4 = SecretReads,
+  M5 = "🌍 External Geo Countries", V5 = ExtCountries,
+  M6 = "🧠 GCP UEBA & Anomalies", V6 = UebaHits
+| project Metric = pack_array(M1, M2, M3, M4, M5, M6), Value = pack_array(V1, V2, V3, V4, V5, V6)
+| mv-expand Metric to typeof(string), Value to typeof(long)
+| take 5000

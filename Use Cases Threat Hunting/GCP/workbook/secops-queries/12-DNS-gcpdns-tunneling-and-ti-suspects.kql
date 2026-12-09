@@ -1,0 +1,30 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+let TiDomains = union isfuzzy=true
+  (datatable(ObservableValue:string, Confidence:int, IsActive:bool)[]),
+  (ThreatIntelIndicators | where TimeGenerated > ago(14d) | where IsActive == true and Confidence >= 60 and ObservableKey has "domain" | project ObservableValue, Confidence, IsActive)
+| summarize MaxTiConf=max(Confidence) by ParentDomain=tolower(trim_end(@"\.", ObservableValue));
+union isfuzzy=true
+  (datatable(TimeGenerated:datetime, VmProjectId:string, SourceIP:string, VmInstanceName:string, QueryName:string, QueryType:string, ResponseCode:string)[]),
+  (GCPDNS | where TimeGenerated between (Start .. End) | project TimeGenerated, VmProjectId, SourceIP, VmInstanceName, QueryName, QueryType, ResponseCode)
+| where isnotempty(QueryName) and (ProjectFilter in ("", "*") or VmProjectId == ProjectFilter)
+| extend Clean = trim_end(@"\.", tolower(QueryName))
+| extend Parts = split(Clean, ".")
+| extend Cnt = array_length(Parts)
+| where Cnt >= 2
+| extend ParentDomain = strcat(tostring(Parts[Cnt-2]), ".", tostring(Parts[Cnt-1])),
+    LeftLen = strlen(tostring(Parts[0]))
+| summarize TotalQueries=count(), DistinctSubdomains=dcount(Clean), NxDomains=countif(ResponseCode =~ "NXDOMAIN"),
+    TxtNullQueries=countif(QueryType in~ ("TXT", "NULL")), MaxLabelLen=max(LeftLen), SampleQueries=make_set(Clean, 5)
+    by ProjectId=VmProjectId, SourceIP, VmInstanceName, ParentDomain
+| join kind=leftouter TiDomains on ParentDomain
+| where isnotnull(MaxTiConf) or MaxLabelLen >= 28 or DistinctSubdomains >= 20 or NxDomains >= 15
+| extend Signal = iff(isnotnull(MaxTiConf), strcat("🔴 TI_DOMAIN_MATCH (Conf:", tostring(MaxTiConf), ")"), "🟠 DNS_TUNNEL_OR_DGA_CANDIDATE")
+| order by isnotnull(MaxTiConf) desc, DistinctSubdomains desc, TotalQueries desc
+| take 5000

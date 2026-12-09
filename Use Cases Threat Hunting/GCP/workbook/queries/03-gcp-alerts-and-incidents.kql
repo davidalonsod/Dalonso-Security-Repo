@@ -1,0 +1,14 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let SeedPrincipal = tolower(trim(" ", base64_decode_tostring("{PrincipalEmail:base64}")));
+let SeedIp = trim(" ", base64_decode_tostring("{CallerIp:base64}"));
+union isfuzzy=true
+  (datatable(TimeGenerated:datetime, SystemAlertId:string, AlertName:string, AlertSeverity:string, ProductName:string, Status:string, Entities:string, ExtendedProperties:string)[]),
+  (SecurityAlert | where TimeGenerated between (Start .. End) | project TimeGenerated, SystemAlertId, AlertName, AlertSeverity, ProductName, Status, Entities, ExtendedProperties)
+| summarize arg_max(TimeGenerated, *) by SystemAlertId
+| where AlertName has_any ("GCP", "Google Cloud", "GKE", "BigQuery", "Cloud Armor", "Cloud Run")
+    or tostring(ExtendedProperties) has_any ("GCPAuditLogs", "GoogleCloudSCC", "GCPIAM", "GKEAudit")
+| project TimeGenerated, AlertSeverity, AlertName, Status, ProductName, SystemAlertId, Entities
+| order by TimeGenerated desc
+| take 5000

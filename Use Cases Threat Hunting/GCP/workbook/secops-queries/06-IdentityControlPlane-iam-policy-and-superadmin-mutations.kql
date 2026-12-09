@@ -1,0 +1,32 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let RegionFilter = trim(" ", base64_decode_tostring("{GcpLocation:base64}"));
+let SeverityFilter = trim(" ", base64_decode_tostring("{Severity:base64}"));
+let SourceFilter = trim(" ", base64_decode_tostring("{SourceTable:base64}"));
+let SelectedPrincipalFilter = trim(" ", base64_decode_tostring("{SelectedPrincipal:base64}"));
+let SelectedIpFilter = trim(" ", base64_decode_tostring("{SelectedIp:base64}"));
+let IdentityMap = union isfuzzy=true
+  (datatable(SearchKey:string)[]),
+  (_GetWatchlist('GCP_EntraIdentityMap'))
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project GcpPrincipalEmail=tolower(tostring(column_ifexists("GcpPrincipalEmail", ""))),
+    EntraObjectId=tostring(column_ifexists("EntraObjectId", "")),
+    EntraUPN=tostring(column_ifexists("EntraUPN", "")),
+    AzureSubscriptionId=tostring(column_ifexists("AzureSubscriptionId", ""));
+union isfuzzy=true
+  (datatable(TimeGenerated:datetime, ProjectId:string, ServiceName:string, MethodName:string, PrincipalEmail:string, AuthenticationInfo:dynamic, RequestMetadata:dynamic, GCPResourceName:string, ServiceData:dynamic, Status:dynamic)[]),
+  (GCPAuditLogs | where TimeGenerated between (Start .. End) | project TimeGenerated, ProjectId, ServiceName, MethodName, PrincipalEmail, AuthenticationInfo=todynamic(AuthenticationInfo), RequestMetadata=todynamic(RequestMetadata), GCPResourceName, ServiceData=todynamic(ServiceData), Status=todynamic(Status))
+| where (ProjectFilter in ("", "*") or ProjectId == ProjectFilter)
+| where MethodName has_any ("SetIamPolicy", "CreateServiceAccountKey", "CreateWorkloadIdentityPoolProvider", "setCommonInstanceMetadata", "setMetadata", "DeleteSink", "CreateExclusion")
+| extend GcpPrincipalEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+    Deltas = tostring(ServiceData.policyDelta.bindingDeltas)
+| where (SelectedPrincipalFilter in ("", "*") or GcpPrincipalEmail contains tolower(SelectedPrincipalFilter))
+    and (SelectedIpFilter in ("", "*") or CallerIp == SelectedIpFilter)
+| join kind=leftouter IdentityMap on GcpPrincipalEmail
+| summarize Events=count(), LastSeenUtc=max(TimeGenerated), Targets=make_set(GCPResourceName, 6), SampleDeltas=take_any(Deltas)
+    by ProjectId, ServiceName, MethodName, GcpPrincipalEmail, EntraUPN=coalesce(EntraUPN, "Unmapped"), CallerIp, CallerUa
+| order by LastSeenUtc desc
+| take 5000

@@ -1,0 +1,45 @@
+let Start = {TimeRange:start};
+let End = {TimeRange:end};
+let ProjectFilter = trim(" ", base64_decode_tostring("{GcpProject:base64}"));
+let SeedPrincipal = tolower(trim(" ", base64_decode_tostring("{PrincipalEmail:base64}")));
+let SeedIp = trim(" ", base64_decode_tostring("{CallerIp:base64}"));
+let GcpBehaviors = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, BehaviorId:string, Title:string, ActionType:string, Categories:string, AttackTechniques:string, DataSources:string, Description:string, Insights:string, AdditionalFields:string, AccountUpn:string)[]),
+    (SentinelBehaviorInfo | where TimeGenerated between (Start .. End)
+     | project TimeGenerated, BehaviorId, Title, ActionType, Categories, AttackTechniques, DataSources, Description, Insights, AdditionalFields, AccountUpn),
+    (BehaviorInfo | where TimeGenerated between (Start .. End) and ServiceSource == "Microsoft Sentinel"
+     | project TimeGenerated, BehaviorId, Title=tostring(column_ifexists("Title", ActionType)), ActionType, Categories, AttackTechniques, DataSources, Description, Insights=tostring(column_ifexists("Insights", "")), AdditionalFields, AccountUpn)
+| where DataSources has_any ("GCP", "GCPAuditLogs", "Google") or AdditionalFields has "GCPAuditLogs";
+let GcpEntities = union isfuzzy=true
+    (datatable(BehaviorId:string, EntityType:string, EntityRole:string, CloudPlatform:string, CloudResource:string, CloudSubscriptionId:string, AccountName:string, RemoteIP:string)[]),
+    (SentinelBehaviorEntities | where TimeGenerated between (Start .. End)
+     | project BehaviorId, EntityType, EntityRole, CloudPlatform, CloudResource, CloudSubscriptionId, AccountName, RemoteIP),
+    (BehaviorEntities | where TimeGenerated between (Start .. End) and ServiceSource == "Microsoft Sentinel"
+     | project BehaviorId, EntityType, EntityRole, CloudPlatform="Google Cloud Platform", CloudResource="", CloudSubscriptionId="", AccountName, RemoteIP)
+| summarize InvolvedEntities=make_set_if(strcat(EntityType, ":", coalesce(iff(isnotempty(CloudResource), CloudResource, ""), iff(isnotempty(AccountName), AccountName, ""), RemoteIP)), isnotempty(EntityType), 10),
+    GcpProjects=make_set_if(CloudSubscriptionId, isnotempty(CloudSubscriptionId), 5),
+    RemoteIps=make_set_if(RemoteIP, isnotempty(RemoteIP), 5)
+    by BehaviorId;
+GcpBehaviors
+| join kind=leftouter GcpEntities on BehaviorId
+| extend AF = parse_json(AdditionalFields)
+| extend Enrich = AF["ueba.enrichments"],
+    SupportingEvidence = tostring(AF.SupportingEvidence),
+    GcpServiceDomain = case(
+        ActionType has_any ("Network", "Vpc", "Dns", "Ingress", "Traffic", "CloudTeardown", "ConfigConnectorBurst"), "GCP Network, DNS & Perimeter Layer",
+        ActionType has_any ("WorkloadIdentity", "Federation", "IdentityTenant", "ServiceAccount", "Iam", "OrgPolicy", "AdminScope", "UserSuspension", "UserUnsuspend"), "GCP WIF, IAM & Identity Layer",
+        ActionType has_any ("Secret", "Kms", "KMS"), "GCP Secret Manager & KMS Layer",
+        ActionType has_any ("Backup", "Velero", "BigQuery", "GCS", "Gcsfuse", "Storage", "DataExport", "PubSub"), "GCP Storage, BigQuery & Backup Layer",
+        ActionType has_any ("GKE", "Gke", "K8s", "Kubernetes", "Kubectl", "Kube", "Pod", "Webhook", "Kyverno", "GitOps"), "GKE & Kubernetes Layer",
+        "GCP Compute, Cloud Run, Vertex AI & MLflow Layer"),
+    ExplainabilityBadges = strcat_delim(",",
+        iff(Insights has "FirstSeen", "FirstSeen", ""),
+        iff(Insights has "HighVolumeAnomaly", "HighVolumeAnomaly", ""),
+        iff(Insights has "UncommonValue", "UncommonValue", ""),
+        iff(Insights has "ThreatIntel", "ThreatIntel", ""))
+| project TimeGenerated, GcpServiceDomain, Title, ActionType, ExplainabilityBadges,
+    Categories, AttackTechniques, AccountUpn, GcpProjects, RemoteIps,
+    IPLocation=tostring(Enrich.IPLocation), ISP=tostring(Enrich.ISP),
+    InvolvedEntities, SupportingEvidence, Description, BehaviorId
+| order by isnotempty(ExplainabilityBadges) desc, TimeGenerated desc
+| take 5000
