@@ -1,0 +1,27 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H09: AzureActivity ARM & GCPAuditLogs Cross-Cloud RBAC/IAM & Policy Mutation Audit
+// Compares administrative privilege, policy, and key-vault mutations side-by-side across Azure subscriptions and GCP projects.
+let Lookback = 14d;
+let AzureMutations = AzureActivity
+| where TimeGenerated > ago(Lookback) and CategoryValue == "Administrative" and ActivityStatusValue in~ ("Succeeded", "Accepted")
+| where OperationNameValue has_any ("roleAssignments", "policyAssignments", "elevateAccess", "diagnosticSettings", "vaults", "managedClusters")
+| summarize EventCount=count(), FirstSeenUtc=min(TimeGenerated), LastSeenUtc=max(TimeGenerated),
+    Scopes=make_set(SubscriptionId, 8), Operations=make_set(OperationNameValue, 12), SourceIps=make_set(CallerIpAddress, 8)
+    by Cloud="Azure_ARM", Principal=tolower(Caller);
+let GcpMutations = GCPAuditLogs
+| where TimeGenerated > ago(Lookback) and tostring(Status.code) in ("", "0", "OK", "200")
+| where ServiceName in ("iam.googleapis.com", "cloudresourcemanager.googleapis.com", "orgpolicy.googleapis.com", "cloudkms.googleapis.com", "logging.googleapis.com")
+    and MethodName has_any ("SetIamPolicy", "Create", "Update", "Delete", "Patch")
+| extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), ""))
+| summarize EventCount=count(), FirstSeenUtc=min(TimeGenerated), LastSeenUtc=max(TimeGenerated),
+    Scopes=make_set(ProjectId, 8), Operations=make_set(strcat(ServiceName, ":", MethodName), 12),
+    SourceIps=make_set(tostring(RequestMetadata.callerIp), 8)
+    by Cloud="GCP_ControlPlane", Principal=Actor;
+union AzureMutations, GcpMutations
+| where isnotempty(Principal)
+| summarize CloudsTouched=dcount(Cloud), CloudList=make_set(Cloud, 2), TotalMutations=sum(EventCount),
+    LastSeenUtc=max(LastSeenUtc), Scopes=make_set(Scopes, 10), Operations=make_set(Operations, 15),
+    SourceIps=make_set(SourceIps, 10)
+    by Principal
+| order by CloudsTouched desc, TotalMutations desc
+| take 250

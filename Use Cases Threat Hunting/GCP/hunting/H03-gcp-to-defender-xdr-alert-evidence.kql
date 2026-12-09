@@ -1,0 +1,36 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H03: GCP Principal & Caller IP Pivot into Microsoft Defender XDR AlertInfo & AlertEvidence
+// Correlates GCP control/data-plane actors and IPs against Defender XDR endpoint, identity, and email/cloud alerts.
+let Lookback = 7d;
+let GcpActorsAndIps = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend GcpActor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    GcpIp = tostring(RequestMetadata.callerIp)
+| where isnotempty(GcpActor) and not(GcpActor endswith "@cloudservices.gserviceaccount.com")
+| summarize GcpEvents=count(), FirstGcpUtc=min(TimeGenerated), LastGcpUtc=max(TimeGenerated),
+    Projects=make_set(ProjectId, 8), HighRiskMethods=make_set(MethodName, 12)
+    by GcpActor, GcpIp;
+let XdrEvidence = AlertEvidence
+| where Timestamp > ago(Lookback)
+| extend EvidenceUpn = tolower(AccountUpn), EvidenceIp = RemoteIP
+| where isnotempty(EvidenceUpn) or isnotempty(EvidenceIp)
+| join kind=inner (
+    AlertInfo
+    | where Timestamp > ago(Lookback)
+    | project AlertId, AlertTitle=Title, AlertSeverity=Severity, AlertCategory=Category, ServiceSource, AttackTechniques
+) on AlertId
+| summarize XdrAlerts=dcount(AlertId), Titles=make_set(AlertTitle, 8), Severities=make_set(AlertSeverity, 4),
+    Devices=make_set(DeviceName, 6), Techniques=make_set(AttackTechniques, 8)
+    by EvidenceUpn, EvidenceIp;
+let JoinByAccount = GcpActorsAndIps
+| join kind=inner (XdrEvidence | where isnotempty(EvidenceUpn)) on $left.GcpActor == $right.EvidenceUpn
+| extend CorrelationKey = strcat("Account:", GcpActor);
+let JoinByIp = GcpActorsAndIps
+| where isnotempty(GcpIp) and GcpIp !in ("private", "gce-internal-ip")
+| join kind=inner (XdrEvidence | where isnotempty(EvidenceIp)) on $left.GcpIp == $right.EvidenceIp
+| extend CorrelationKey = strcat("RemoteIP:", GcpIp);
+union JoinByAccount, JoinByIp
+| project LastGcpUtc, CorrelationKey, GcpActor, GcpIp, XdrAlerts, Severities, Titles,
+    Devices, Projects, GcpEvents, HighRiskMethods, Techniques
+| order by XdrAlerts desc, GcpEvents desc
+| take 250

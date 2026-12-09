@@ -1,0 +1,25 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H11: GoogleCloudSCC Active Finding Aging, Attack Exposure Score & Repeat Principal Audit
+let Lookback = 30d;
+GoogleCloudSCC
+| where TimeGenerated > ago(Lookback)
+| extend FindingJson = parse_json(Findings)
+| extend FindingName = tostring(FindingJson.name)
+| where isnotempty(FindingName)
+| summarize FirstIngestedUtc=min(TimeGenerated), LatestUpdateUtc=max(TimeGenerated), ExportCount=count(),
+    arg_max(TimeGenerated, *) by FindingName
+| extend State = tostring(FindingJson.state),
+    MuteState = tostring(FindingJson.mute),
+    SccSeverity = toupper(tostring(FindingJson.severity)),
+    FindingClass = coalesce(tostring(FindingJson.findingClass), "UNSPECIFIED"),
+    Category = tostring(FindingJson.category),
+    ResourceName = tostring(FindingJson.resourceName),
+    GCPProjectId = coalesce(extract(@"projects/([^/]+)", 1, tostring(FindingJson.resourceName)), "UnknownProject"),
+    ActorEmail = tolower(coalesce(tostring(FindingJson.access.principalEmail), "")),
+    ExposureScore = coalesce(todouble(FindingJson.attackExposure.score), 0.0)
+| where State == "ACTIVE" and MuteState != "MUTED"
+| extend OpenAgeHours = round(datetime_diff('minute', now(), FirstIngestedUtc) / 60.0, 1)
+| project LatestUpdateUtc, OpenAgeHours, SccSeverity, ExposureScore, FindingClass, Category,
+    GCPProjectId, ResourceName, ActorEmail, ExportCount, FindingName
+| order by ExposureScore desc, OpenAgeHours desc
+| take 250

@@ -1,0 +1,20 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H10: BigQuery & Cloud Storage Data Exfiltration, Extract Jobs & Cross-Project Transfer Hunt
+let Lookback = 7d;
+GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| where ServiceName in ("bigquery.googleapis.com", "bigquerydatatransfer.googleapis.com", "storage.googleapis.com", "storagetransfer.googleapis.com")
+| extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+    ReqStr = tostring(Request),
+    SvcStr = tostring(ServiceData)
+| where MethodName has_any ("InsertJob", "TableDataService.List", "PatchDataset", "SetIamPolicy", "storage.objects.get", "storage.objects.copy", "hmacKeys.create", "transferJobs.create")
+| summarize TotalEvents=count(), DistinctResources=dcount(GCPResourceName),
+    ExtractOrTransferHits=countif(ReqStr has "destinationUris" or ServiceName has "transfer"),
+    FirstSeenUtc=min(TimeGenerated), LastSeenUtc=max(TimeGenerated),
+    Methods=make_set(MethodName, 10), SampleResources=make_set(GCPResourceName, 10), UserAgents=make_set(CallerUa, 6)
+    by GCPProjectId=ProjectId, ServiceName, ActorEmail, CallerIp
+| where CallerIp !in ("private", "gce-internal-ip", "") or ExtractOrTransferHits > 0 or DistinctResources >= 25
+| order by ExtractOrTransferHits desc, DistinctResources desc
+| take 250

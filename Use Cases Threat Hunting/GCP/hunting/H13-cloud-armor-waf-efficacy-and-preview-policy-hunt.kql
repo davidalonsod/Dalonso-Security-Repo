@@ -1,0 +1,26 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H13: Cloud Armor Load Balancer & CDN Rule Efficacy, Preview-Only Matches & Bypass Candidates
+// Identifies attackers triggering Cloud Armor PreviewSecurityPolicy rules (not yet enforced!) or mixing DENY + 200 OK traffic.
+let Lookback = 7d;
+GCPLoadBalancerLogs_CL
+| where TimeGenerated > ago(Lookback)
+| extend ClientIp = coalesce(RemoteIp, PayloadRemoteIp, ""),
+    EnforcedName = tostring(EnforcedSecurityPolicy.name),
+    EnforcedOutcome = toupper(coalesce(tostring(EnforcedSecurityPolicy.outcome), "NONE")),
+    PreviewName = tostring(PreviewSecurityPolicy.name),
+    PreviewOutcome = toupper(coalesce(tostring(PreviewSecurityPolicy.outcome), "NONE")),
+    PreconfiguredIds = tostring(EnforcedSecurityPolicy.preconfiguredExprIds),
+    StatusInt = toint(RequestStatus)
+| where isnotempty(ClientIp)
+| summarize TotalRequests=count(),
+    DeniedCount=countif(EnforcedOutcome in ("DENY", "THROTTLE")),
+    PreviewWouldDenyCount=countif(PreviewOutcome in ("DENY", "THROTTLE") and EnforcedOutcome !in ("DENY", "THROTTLE")),
+    Allowed2xxCount=countif(StatusInt between (200 .. 299)),
+    DistinctUrls=dcount(RequestUrl),
+    Policies=make_set(coalesce(iff(isnotempty(EnforcedName), EnforcedName, ""), PreviewName), 6),
+    MatchedWafExprs=make_set(PreconfiguredIds, 8),
+    UserAgents=make_set(UserAgent, 5)
+    by GCPProjectId=ProjectId, BackendServiceName, ClientIp
+| where PreviewWouldDenyCount > 0 or (DeniedCount >= 5 and Allowed2xxCount >= 5)
+| order by PreviewWouldDenyCount desc, DeniedCount desc
+| take 250

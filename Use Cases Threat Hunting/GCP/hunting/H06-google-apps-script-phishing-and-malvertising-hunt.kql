@@ -1,0 +1,33 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H06: Google Apps Script Phishing & Malvertising Click-Through to Entra Sign-In & GCP Activity Hunt
+// Hunts for users clicking script.google.com / script.googleusercontent.com links followed by anomalous Entra/GCP sessions.
+let Lookback = 7d;
+let AppsScriptVisits = union
+    (UrlClickEvents
+    | where TimeGenerated > ago(Lookback)
+    | where Url has_any ("script.google.com", "script.googleusercontent.com", "storage.googleapis.com")
+    | project ClickTime=TimeGenerated, UserUpn=tolower(AccountUpn), ClickIp=IPAddress, LureUrl=Url, Source="SafeLinks", Verdict=ThreatTypes),
+    (DeviceNetworkEvents
+    | where Timestamp > ago(Lookback)
+    | where RemoteUrl has_any ("script.google.com/macros/s/", "script.googleusercontent.com")
+    | project ClickTime=Timestamp, UserUpn=tolower(InitiatingProcessAccountUpn), ClickIp=LocalIP, LureUrl=RemoteUrl, Source=InitiatingProcessFileName, Verdict="BrowserNetworkConnect")
+| where isnotempty(UserUpn)
+| summarize FirstClickUtc=min(ClickTime), LastClickUtc=max(ClickTime), ClickCount=count(),
+    Urls=tostring(make_set(LureUrl, 8)), Verdicts=tostring(make_set(Verdict, 4))
+    by UserUpn;
+let PostClickCloud = union
+    (SigninLogs
+    | where TimeGenerated > ago(Lookback)
+    | project CloudTime=TimeGenerated, UserUpn=tolower(UserPrincipalName), Plane="EntraSignin", Ip=IPAddress, Action=strcat(AppDisplayName, " (Risk:", RiskLevelDuringSignIn, ")")),
+    (GCPAuditLogs
+    | where TimeGenerated > ago(Lookback)
+    | extend UserUpn = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), ""))
+    | project CloudTime=TimeGenerated, UserUpn, Plane="GCPAuditLogs", Ip=tostring(RequestMetadata.callerIp), Action=strcat(ServiceName, ":", MethodName));
+AppsScriptVisits
+| join kind=inner PostClickCloud on UserUpn
+| where CloudTime between (FirstClickUtc .. (LastClickUtc + 4h))
+| summarize CloudEventsAfterClick=count(), CloudPlanes=make_set(Plane, 4), ObservedIps=make_set(Ip, 8),
+    Actions=make_set(Action, 12)
+    by UserUpn, FirstClickUtc, ClickCount, Urls, Verdicts
+| order by CloudEventsAfterClick desc
+| take 200

@@ -1,0 +1,53 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H16: GCP Audit Logs UEBA Network & Identity Layer, BehaviorAnalytics Priority & ML Anomalies Hunt
+// Expands far beyond Sentinel's native "Anomalous GCP IAM Activity" (IAM-only) to cover all 20 UEBA-enriched Google APIs
+// (Compute/VPC network layer, GKE, Cloud Run, Secret Manager, KMS, BigQuery, Storage, Cloud SQL, DNS) + all 6 GCP ML Anomaly templates.
+let Lookback = 14d;
+let ClassicUebaGcp = BehaviorAnalytics
+| where TimeGenerated > ago(Lookback)
+| where EventSource =~ "GCP Audit Logs" or NativeTableName =~ "GCPAuditLogs" or EventVendor =~ "Google"
+| where InvestigationPriority > 0 or tostring(ActivityInsights) has "True" or tostring(UsersInsights) has "True"
+| extend GcpLayer = case(
+    ActivityType has_any ("compute", "firewall", "network", "subnetwork", "route", "router", "vpn", "dns", "apigee"), "GCP_UEBA_Network_Layer",
+    ActivityType has_any ("secretmanager", "cloudkms"), "GCP_UEBA_Secrets_And_KMS",
+    ActivityType has_any ("storage", "bigquery", "cloudsql", "firestore"), "GCP_UEBA_Data_Plane",
+    ActivityType has_any ("container", "k8s", "run", "cloudfunctions", "appengine"), "GCP_UEBA_Container_And_Serverless",
+    "GCP_UEBA_Identity_And_IAM"),
+    Actor = tolower(coalesce(UserPrincipalName, ActorPrincipalName, tostring(UsersInsights.UserPrincipalName), UserName))
+| project TimeGenerated, SignalSource="BehaviorAnalytics", GcpLayer, Actor,
+    ScoreOrPriority=todouble(InvestigationPriority), PatternOrTemplate=strcat(ActionType, " | ", ActivityType),
+    SourceIp=SourceIPAddress, GeoLocation=SourceIPLocation, Insights=strcat("User:", tostring(UsersInsights), " Act:", tostring(ActivityInsights));
+let MlAnomaliesGcp = Anomalies
+| where TimeGenerated > ago(Lookback) and RuleStatus in~ ("Production", "Flighting")
+| where AnomalyTemplateName has_any ("GCP", "Google Cloud") or Description has_any ("GCP Audit Logs", "Google Cloud")
+| extend GcpLayer = case(
+    AnomalyTemplateName has "Secret or KMS", "GCP_ML_Anomaly_Secrets_KMS",
+    AnomalyTemplateName has "Privileged Action", "GCP_ML_Anomaly_Privileged_IAM",
+    AnomalyTemplateName has "Resource Deployment", "GCP_ML_Anomaly_Resource_Deployment",
+    AnomalyTemplateName has "Login", "GCP_ML_Anomaly_Login",
+    "GCP_ML_Anomaly_Infra_And_Discovery"),
+    Actor = tolower(coalesce(UserPrincipalName, UserName))
+| project TimeGenerated, SignalSource="Sentinel_ML_Anomalies", GcpLayer, Actor,
+    ScoreOrPriority=round(Score, 3), PatternOrTemplate=AnomalyTemplateName,
+    SourceIp=SourceIpAddress, GeoLocation=tostring(SourceLocation), Insights=tostring(AnomalyReasons);
+let BehaviorsLayerGcp = SentinelBehaviorInfo
+| where TimeGenerated > ago(Lookback)
+| where DataSources has_any ("GCPAuditLogs", "GCP", "Google") or ServiceSource has_any ("GCP", "Google") or AdditionalFields has "GCPAuditLogs"
+| join kind=leftouter (
+    SentinelBehaviorEntities
+    | where TimeGenerated > ago(Lookback)
+    | summarize EntitiesSummary=tostring(make_set(strcat(EntityType, ":", coalesce(CloudResource, AccountName, RemoteIP)), 8)),
+        SampleIp=take_any(RemoteIP)
+        by BehaviorId
+) on BehaviorId
+| extend AF = parse_json(AdditionalFields)
+| extend Enrich = AF["ueba.enrichments"],
+    SupportingEvidence = tostring(AF.SupportingEvidence)
+| project TimeGenerated, SignalSource="SentinelBehaviorInfo_103_GCP_Behaviors", GcpLayer=Categories,
+    Actor=tolower(AccountUpn), ScoreOrPriority=iff(Insights has_any ("FirstSeen", "HighVolumeAnomaly", "UncommonValue", "ThreatIntel"), 5.0, 1.0),
+    PatternOrTemplate=strcat(ActionType, ": ", Title),
+    SourceIp=coalesce(SampleIp, ""), GeoLocation=tostring(Enrich.IPLocation),
+    Insights=strcat("Insights:", Insights, " Entities:", EntitiesSummary, " RawEvidence:", SupportingEvidence);
+union isfuzzy=true ClassicUebaGcp, MlAnomaliesGcp, BehaviorsLayerGcp
+| order by ScoreOrPriority desc, TimeGenerated desc
+| take 300

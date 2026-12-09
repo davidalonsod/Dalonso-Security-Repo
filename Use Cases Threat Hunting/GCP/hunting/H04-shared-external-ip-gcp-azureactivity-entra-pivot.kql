@@ -1,0 +1,33 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H04: Tri-Cloud Shared External IP Pivot Across GCPAuditLogs, AzureActivity & Microsoft Entra Sign-Ins
+// Surfaces external non-RFC1918 source IPs active in GCP and simultaneously touching Azure ARM or Entra ID.
+let Lookback = 7d;
+let GcpIpFootprint = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend SourceIp = tostring(RequestMetadata.callerIp),
+    GcpActor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), ""))
+| where isnotempty(SourceIp) and isnotnull(parse_ipv4(SourceIp)) and ipv4_is_private(SourceIp) == false
+| summarize GcpEvents=count(), GcpActors=make_set(GcpActor, 8), GcpProjects=make_set(ProjectId, 8),
+    GcpMethods=make_set(MethodName, 10), GcpUserAgents=make_set(tostring(RequestMetadata.callerSuppliedUserAgent), 6)
+    by SourceIp;
+let AzureAndEntraFootprint = union
+    (AzureActivity
+    | where TimeGenerated > ago(Lookback) and isnotempty(CallerIpAddress)
+    | project SourceIp=CallerIpAddress, MsPlane="AzureActivity", MsActor=tolower(Caller), MsAction=OperationNameValue, MsOutcome=ActivityStatusValue),
+    (SigninLogs
+    | where TimeGenerated > ago(Lookback) and isnotempty(IPAddress)
+    | project SourceIp=IPAddress, MsPlane="EntraSigninLogs", MsActor=tolower(UserPrincipalName), MsAction=AppDisplayName, MsOutcome=iff(ResultType == "0", "Success", ResultType)),
+    (AADServicePrincipalSignInLogs
+    | where TimeGenerated > ago(Lookback) and isnotempty(IPAddress)
+    | project SourceIp=IPAddress, MsPlane="EntraSpSigninLogs", MsActor=tolower(ServicePrincipalName), MsAction=ResourceDisplayName, MsOutcome=iff(ResultType == "0", "Success", ResultType))
+| summarize MsEvents=count(), MsPlanes=make_set(MsPlane, 4), MsActors=make_set(MsActor, 8), MsActions=make_set(MsAction, 10),
+    FailedMsEvents=countif(MsOutcome !in ("Success", "Succeeded", "Accepted", "0"))
+    by SourceIp;
+GcpIpFootprint
+| join kind=inner AzureAndEntraFootprint on SourceIp
+| extend Geo = geo_info_from_ip_address(SourceIp)
+| extend Country = tostring(Geo.country), City = tostring(Geo.city)
+| project SourceIp, Country, City, GcpEvents, MsEvents, FailedMsEvents, MsPlanes,
+    GcpActors, MsActors, GcpProjects, GcpMethods, MsActions, GcpUserAgents
+| order by FailedMsEvents desc, GcpEvents desc
+| take 250

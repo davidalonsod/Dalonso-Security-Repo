@@ -1,0 +1,28 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H15: GKEAudit Interactive kubectl Users & GCPCloudSQL pgAudit Administrative Session Hunt
+let Lookback = 7d;
+let GkeInteractive = GKEAudit
+| where TimeGenerated > ago(Lookback)
+| extend Actor = tolower(coalesce(tostring(ProtoPayload.authenticationInfo.principalEmail), tostring(JsonPayload.user.username), "")),
+    CallerIp = coalesce(tostring(ProtoPayload.requestMetadata.callerIp), tostring(JsonPayload.sourceIPs[0]), ""),
+    ClusterOrDb = coalesce(tostring(Labels["cluster_name"]), "GKECluster"),
+    Action = coalesce(tostring(ProtoPayload.methodName), tostring(JsonPayload.verb), ""),
+    Target = coalesce(tostring(ProtoPayload.resourceName), tostring(JsonPayload.objectRef.resource), "")
+| where isnotempty(Actor) and not(Actor startswith "system:" and Actor != "system:anonymous")
+| summarize Events=count(), FirstUtc=min(TimeGenerated), LastUtc=max(TimeGenerated),
+    Actions=make_set(Action, 10), Targets=make_set(Target, 8)
+    by Surface="GKEAudit", Actor, CallerIp, ClusterOrDb;
+let CloudSqlInteractive = GCPCloudSQL
+| where TimeGenerated > ago(Lookback)
+| extend Actor = tolower(coalesce(AuthInfoPrincipalEmail, RequestUser, "")),
+    CallerIp = RequestMetadataCallerIP,
+    ClusterOrDb = coalesce(GCPResourceName, RequestDatabase, "CloudSQL"),
+    Action = coalesce(RequestCommand, MethodName, "engine_session"),
+    Target = coalesce(RequestDatabase, ResourceLabelsDatabaseId, "")
+| where isnotempty(Actor)
+| summarize Events=count(), FirstUtc=min(TimeGenerated), LastUtc=max(TimeGenerated),
+    Actions=make_set(Action, 10), Targets=make_set(Target, 8)
+    by Surface="GCPCloudSQL", Actor, CallerIp, ClusterOrDb;
+union GkeInteractive, CloudSqlInteractive
+| order by Events desc
+| take 250

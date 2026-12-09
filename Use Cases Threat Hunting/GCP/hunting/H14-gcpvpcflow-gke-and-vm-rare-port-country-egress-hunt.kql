@@ -1,0 +1,21 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H14: GCPVPCFlow GKE Pod & Compute VM Rare Outbound Ports, Countries & External ASNs
+let Lookback = 24h;
+GCPVPCFlow
+| where TimeGenerated > ago(Lookback)
+| where isnotempty(SrcIp) and isnotempty(DestIp)
+| where ipv4_is_private(SrcIp) and isnotnull(parse_ipv4(DestIp)) and ipv4_is_private(DestIp) == false
+| where isempty(DestGoogleServiceType)
+| extend BytesLong = coalesce(tolong(BytesSent), 0),
+    DestPortInt = coalesce(toint(DestPort), 0),
+    Workload = coalesce(
+        iff(isnotempty(SrcGkeClusterName), strcat("GKE:", SrcGkeClusterName, "/", SrcGkePodNamespace, "/", SrcGkePodName), ""),
+        SrcInstanceVmName,
+        SrcIp)
+| summarize TotalMB=round(sum(todouble(BytesLong)) / 1048576.0, 2), Flows=count(),
+    DistinctWorkloads=dcount(Workload), Workloads=make_set(Workload, 6), SampleDestIps=make_set(DestIp, 8)
+    by GCPProjectId=ProjectId, VpcName=SrcVpcName, DestPort=DestPortInt,
+       DestCountry=coalesce(DestLocationCountry, "Unknown"), DestAsn=coalesce(DestLocationAsn, "Unknown")
+| where DestPort !in (80, 443, 53, 123) or TotalMB >= 50.0
+| order by TotalMB desc, DistinctWorkloads asc
+| take 250

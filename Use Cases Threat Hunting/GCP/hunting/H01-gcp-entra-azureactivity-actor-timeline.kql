@@ -1,0 +1,53 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H01: GCP <-> Microsoft Entra ID <-> AzureActivity Unified Actor Timeline
+// Reconstructs a single human or federated principal's chronological footprint across GCP Audit/IAM, Entra Sign-In/Audit, and Azure ARM.
+let SeedPrincipalEmail = "REPLACE_WITH_PRINCIPAL_EMAIL";
+let SeedProjectId = "REPLACE_WITH_GCP_PROJECT_ID";
+let Lookback = 7d;
+let IdentityMap = _GetWatchlist('GCP_EntraIdentityMap')
+| where tolower(tostring(column_ifexists("Verified", ""))) == "true"
+| project GcpEmail=tolower(tostring(column_ifexists("GcpPrincipalEmail", ""))),
+    EntraUpn=tolower(tostring(column_ifexists("EntraUPN", ""))),
+    EntraObj=tolower(tostring(column_ifexists("EntraObjectId", "")));
+let MappedEntraUpns = IdentityMap
+| where SeedPrincipalEmail == "REPLACE_WITH_PRINCIPAL_EMAIL" or GcpEmail == tolower(SeedPrincipalEmail) or EntraUpn == tolower(SeedPrincipalEmail)
+| project EntraUpn;
+let GcpAuditLeg = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent)
+| where (SeedPrincipalEmail == "REPLACE_WITH_PRINCIPAL_EMAIL" or Actor == tolower(SeedPrincipalEmail))
+    and (SeedProjectId == "REPLACE_WITH_GCP_PROJECT_ID" or ProjectId == SeedProjectId)
+| project EventTime=TimeGenerated, CloudPlane="GCP_AuditLogs", ScopeId=ProjectId, Actor,
+    SourceIp=CallerIp, Operation=strcat(ServiceName, ":", MethodName), TargetResource=GCPResourceName,
+    Outcome=iff(tostring(Status.code) in ("", "0", "OK", "200"), "Success", strcat("Error:", tostring(Status.code))),
+    ClientContext=CallerUa;
+let EntraSigninLeg = union
+    (SigninLogs | where TimeGenerated > ago(Lookback) | project TimeGenerated, UserPrincipalName, IPAddress, AppDisplayName, ResultType, RiskLevelDuringSignIn, UserAgent),
+    (AADNonInteractiveUserSignInLogs | where TimeGenerated > ago(Lookback) | project TimeGenerated, UserPrincipalName, IPAddress, AppDisplayName, ResultType, RiskLevelDuringSignIn, UserAgent)
+| extend Actor = tolower(UserPrincipalName)
+| where SeedPrincipalEmail == "REPLACE_WITH_PRINCIPAL_EMAIL" or Actor == tolower(SeedPrincipalEmail) or Actor in (MappedEntraUpns)
+| project EventTime=TimeGenerated, CloudPlane="Entra_SignIn", ScopeId="EntraTenant", Actor,
+    SourceIp=IPAddress, Operation=strcat("SignIn:", AppDisplayName), TargetResource=AppDisplayName,
+    Outcome=iff(ResultType == "0", strcat("Success (Risk:", RiskLevelDuringSignIn, ")"), strcat("Failure:", ResultType)),
+    ClientContext=UserAgent;
+let EntraAuditLeg = AuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend Actor = tolower(tostring(InitiatedBy.user.userPrincipalName)),
+    CallerIp = tostring(InitiatedBy.user.ipAddress),
+    TargetName = tostring(TargetResources[0].displayName)
+| where SeedPrincipalEmail == "REPLACE_WITH_PRINCIPAL_EMAIL" or Actor == tolower(SeedPrincipalEmail) or Actor in (MappedEntraUpns)
+| project EventTime=TimeGenerated, CloudPlane="Entra_AuditLogs", ScopeId="EntraTenant", Actor,
+    SourceIp=CallerIp, Operation=OperationName, TargetResource=TargetName, Outcome=Result, ClientContext=Category;
+let AzureArmLeg = AzureActivity
+| where TimeGenerated > ago(Lookback)
+| extend Actor = tolower(Caller)
+| where SeedPrincipalEmail == "REPLACE_WITH_PRINCIPAL_EMAIL" or Actor == tolower(SeedPrincipalEmail) or Actor in (MappedEntraUpns)
+| project EventTime=TimeGenerated, CloudPlane="Azure_ARM_Activity", ScopeId=SubscriptionId, Actor,
+    SourceIp=CallerIpAddress, Operation=OperationNameValue, TargetResource=_ResourceId,
+    Outcome=ActivityStatusValue, ClientContext=CategoryValue;
+union GcpAuditLeg, EntraSigninLeg, EntraAuditLeg, AzureArmLeg
+| where isnotempty(Actor)
+| order by EventTime desc
+| take 500

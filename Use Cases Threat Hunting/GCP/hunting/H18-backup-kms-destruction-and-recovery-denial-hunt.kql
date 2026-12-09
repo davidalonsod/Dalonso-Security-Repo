@@ -1,0 +1,35 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H18: Backup, KMS Key Destruction & Security-Control Degradation Following Workload-Identity Activity
+// Implements Essential Hunt #7: surfaces recovery-denial patterns (Cloud SQL backup deletion, BackupDR/GKE Backup deletion,
+// KMS DestroyCryptoKeyVersion, logging sink/exclusion tampering, firewall/SCC weakening) by federated or SA principals.
+let Lookback = 14d;
+let FederationAndImpersonation = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    WifSubject = tostring(AuthenticationInfo.principalSubject)
+| where isnotempty(WifSubject) or ServiceName in ("sts.googleapis.com", "iamcredentials.googleapis.com")
+| summarize FirstWifOrMintUtc=min(TimeGenerated), TokenEvents=count(), Subjects=make_set(WifSubject, 5) by Actor;
+let RecoveryAndControlDegradation = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend Actor = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    ReqStr = tostring(Request)
+| extend DegradationCategory = case(
+    ServiceName == "cloudkms.googleapis.com" and MethodName has_any ("DestroyCryptoKeyVersion", "DisableCryptoKeyVersion"), "KMS_Key_Destruction_Or_Disable",
+    ServiceName == "sqladmin.googleapis.com" and (MethodName has "backupRuns.delete" or ReqStr has "\"enabled\":false"), "CloudSQL_Backup_Degradation",
+    ServiceName in ("gkebackup.googleapis.com", "backupdr.googleapis.com") and MethodName has "Delete", "BackupVault_Or_Plan_Deletion",
+    ServiceName == "logging.googleapis.com" and MethodName has_any ("DeleteSink", "UpdateSink", "CreateExclusion", "UpdateExclusion"), "Logging_Sink_Or_Exclusion_Tampering",
+    ServiceName == "securitycenter.googleapis.com" and MethodName has_any ("UpdateMuteConfig", "CreateMuteConfig", "DeleteNotificationConfig"), "SCC_Mute_Or_Notification_Degradation",
+    "")
+| where isnotempty(DegradationCategory)
+| summarize FirstDegradeUtc=min(TimeGenerated), LastDegradeUtc=max(TimeGenerated), DegradeCount=count(),
+    Categories=make_set(DegradationCategory, 6), Methods=make_set(MethodName, 8), Targets=make_set(GCPResourceName, 10),
+    Projects=make_set(ProjectId, 6), CallerIps=make_set(CallerIp, 6)
+    by Actor;
+RecoveryAndControlDegradation
+| join kind=leftouter FederationAndImpersonation on Actor
+| extend PrecededByWifOrImpersonation = isnotnull(FirstWifOrMintUtc) and FirstDegradeUtc >= FirstWifOrMintUtc
+| project LastDegradeUtc, PrecededByWifOrImpersonation, Actor, Categories, DegradeCount,
+    TokenEvents=coalesce(TokenEvents, 0), Subjects, Projects, CallerIps, Methods, Targets
+| order by PrecededByWifOrImpersonation desc, DegradeCount desc
+| take 250

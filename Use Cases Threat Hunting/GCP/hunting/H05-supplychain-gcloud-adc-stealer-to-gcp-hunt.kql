@@ -1,0 +1,36 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H05: Supply-Chain Developer Endpoint Credential Access (LiteLLM .pth / npm Miasma / TeamPCP / VSX) to GCP Replay
+// Hunts across MDE DeviceFileEvents + DeviceProcessEvents for local gcloud ADC/key access and correlates with GCP API usage.
+let Lookback = 7d;
+let EndpointCredTouches = union
+    (DeviceFileEvents
+    | where Timestamp > ago(Lookback)
+    | where FileName in~ ("application_default_credentials.json", "credentials.db", "access_tokens.db", "google_compute_engine", "sitecustomize.py", "usercustomize.py")
+        or FileName endswith ".pth"
+        or (FileName endswith ".json" and FolderPath has_any (".config/gcloud", "AppData\\Roaming\\gcloud"))
+    | project EventTime=Timestamp, DeviceName=tolower(DeviceName), ActorUpn=tolower(InitiatingProcessAccountUpn),
+        Proc=InitiatingProcessFileName, Cmd=InitiatingProcessCommandLine, TargetFile=strcat(FolderPath, "/", FileName)),
+    (DeviceProcessEvents
+    | where Timestamp > ago(Lookback)
+    | where ProcessCommandLine has_any ("gcloud auth", "application_default_credentials", "GOOGLE_APPLICATION_CREDENTIALS", "gsutil cp", "bq extract")
+    | project EventTime=Timestamp, DeviceName=tolower(DeviceName), ActorUpn=tolower(AccountUpn),
+        Proc=FileName, Cmd=ProcessCommandLine, TargetFile=FolderPath)
+| summarize EndpointHits=count(), FirstTouchUtc=min(EventTime), LastTouchUtc=max(EventTime),
+    Processes=make_set(Proc, 8), Commands=make_set(Cmd, 6), Files=make_set(TargetFile, 8)
+    by DeviceName, ActorUpn;
+let GcpUserActivity = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend ActorUpn = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent)
+| where isnotempty(ActorUpn)
+| summarize GcpApiCalls=count(), DistinctCallerIps=dcount(CallerIp), CallerIps=make_set(CallerIp, 8),
+    UserAgents=make_set(CallerUa, 6), GcpServices=make_set(ServiceName, 8), GcpMethods=make_set(MethodName, 10)
+    by ActorUpn;
+EndpointCredTouches
+| join kind=leftouter GcpUserActivity on ActorUpn
+| project LastTouchUtc, DeviceName, ActorUpn, EndpointHits, Processes, Files,
+    GcpApiCalls=coalesce(GcpApiCalls, 0), DistinctCallerIps=coalesce(DistinctCallerIps, 0),
+    CallerIps, UserAgents, GcpServices, GcpMethods
+| order by DistinctCallerIps desc, EndpointHits desc
+| take 250

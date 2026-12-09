@@ -1,0 +1,30 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H19: Rapid Post-RCE Cryptomining (XMRig / Stratum) & GKE CertificateSigningRequest (CSR) Persistence Hunt
+// Hunts for 48h CVE-to-XMRig deployment indicators across GCPDNS, GCPVPCFlow & GoogleCloudSCC plus Kubernetes CSR client-cert backdoors.
+let Lookback = 7d;
+let StratumPorts = dynamic(["3333", "4444", "5555", "7777", "9000", "14433", "14444", "45560"]);
+let DnsMining = GCPDNS
+| where TimeGenerated > ago(Lookback)
+| where QueryName matches regex @"(?i)(xmrig|monero|minexmr|supportxmr|nanopool|hashvault|c3pool|2miners|herominers|f2pool|nicehash)"
+| summarize HitCount=count(), LastSeenUtc=max(TimeGenerated), Indicators=make_set(QueryName, 8)
+    by Signal="GCPDNS_MiningPoolLookup", ProjectId=coalesce(VmProjectId, ResourceLabelsProjectId), WorkloadOrActor=coalesce(VmInstanceName, SourceIP);
+let VpcStratum = GCPVPCFlow
+| where TimeGenerated > ago(Lookback)
+| where DestPort in (StratumPorts) and isnotempty(DestIp) and isnotnull(parse_ipv4(DestIp)) and ipv4_is_private(DestIp) == false
+| extend Workload = coalesce(iff(isnotempty(SrcGkeClusterName), strcat("GKE:", SrcGkeClusterName, "/", SrcGkePodName), ""), SrcInstanceVmName, SrcIp)
+| summarize HitCount=count(), LastSeenUtc=max(TimeGenerated), Indicators=make_set(strcat(DestIp, ":", DestPort), 8)
+    by Signal="GCPVPCFlow_StratumPortEgress", ProjectId, WorkloadOrActor=Workload;
+let GkeCsrBackdoor = GKEAudit
+| where TimeGenerated > ago(Lookback)
+| extend Res = tolower(coalesce(tostring(ProtoPayload.resourceName), tostring(JsonPayload.objectRef.resource), "")),
+    Verb = tolower(coalesce(tostring(ProtoPayload.methodName), tostring(JsonPayload.verb), "")),
+    Actor = tolower(coalesce(tostring(ProtoPayload.authenticationInfo.principalEmail), tostring(JsonPayload.user.username), "")),
+    Cluster = coalesce(tostring(Labels["cluster_name"]), "GKE"),
+    Proj = coalesce(tostring(Labels["project_id"]), extract(@"projects/([^/]+)/", 1, logName), "")
+| where Res has "certificatesigningrequests" and Verb has_any ("create", "update", "patch", "approval")
+    and not(Actor startswith "system:node:" or Actor startswith "system:kube-")
+| summarize HitCount=count(), LastSeenUtc=max(TimeGenerated), Indicators=make_set(strcat(Verb, " -> ", Res), 6)
+    by Signal="GKEAudit_K8sCsrPersistence", ProjectId=Proj, WorkloadOrActor=strcat(Cluster, " | ", Actor);
+union DnsMining, VpcStratum, GkeCsrBackdoor
+| order by LastSeenUtc desc, HitCount desc
+| take 250

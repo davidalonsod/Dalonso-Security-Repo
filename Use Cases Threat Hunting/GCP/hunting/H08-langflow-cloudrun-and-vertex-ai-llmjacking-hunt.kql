@@ -1,0 +1,21 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H08: AI Platform Exploitation (Langflow / Cloud Run) & Vertex AI LLM-Jacking / Secret Manager Hunt
+// Profiles Vertex AI (aiplatform.googleapis.com) model invocations, custom jobs, and Cloud Run ingress anomalies.
+let Lookback = 7d;
+let VertexAndAiAudit = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| where ServiceName in ("aiplatform.googleapis.com", "ml.googleapis.com", "notebooks.googleapis.com", "secretmanager.googleapis.com")
+| extend ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent),
+    StatusCode = tostring(Status.code)
+| summarize TotalCalls=count(), DeniedCalls=countif(StatusCode !in ("", "0", "OK", "200")),
+    ExternalCalls=countif(CallerIp !in ("private", "gce-internal-ip", "")),
+    FirstSeenUtc=min(TimeGenerated), LastSeenUtc=max(TimeGenerated),
+    Services=make_set(ServiceName, 4), Methods=make_set(MethodName, 12),
+    Resources=make_set(GCPResourceName, 10), CallerIps=make_set(CallerIp, 8), UserAgents=make_set(CallerUa, 6)
+    by GCPProjectId=ProjectId, ActorEmail
+| extend IsExternalCaller = ExternalCalls > 0;
+VertexAndAiAudit
+| order by DeniedCalls desc, TotalCalls desc
+| take 250

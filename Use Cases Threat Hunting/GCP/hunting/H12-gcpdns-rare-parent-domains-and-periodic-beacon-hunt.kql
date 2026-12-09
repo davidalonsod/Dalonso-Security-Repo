@@ -1,0 +1,21 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H12: GCPDNS Rare Parent Domains, Long Subdomain Labels & Inter-Arrival Periodic Beaconing
+let Lookback = 24h;
+GCPDNS
+| where TimeGenerated > ago(Lookback) and isnotempty(QueryName) and isnotempty(SourceIP)
+| extend CleanQname = trim_end(@"\.", tolower(QueryName))
+| extend Labels = split(CleanQname, ".")
+| extend LabelCount = array_length(Labels)
+| where LabelCount >= 2
+| extend ParentDomain = strcat(tostring(Labels[LabelCount - 2]), ".", tostring(Labels[LabelCount - 1])),
+    LeftLen = strlen(tostring(Labels[0])),
+    GCPProjectId = coalesce(VmProjectId, ResourceLabelsProjectId, "UnknownProject")
+| where not(ParentDomain in ("googleapis.com", "google.com", "gvt1.com", "gstatic.com", "internal"))
+| summarize QueryCount=count(), DistinctVms=dcount(SourceIP), DistinctSubdomains=dcount(CleanQname),
+    MaxLabelLen=max(LeftLen), NxCount=countif(ResponseCode =~ "NXDOMAIN"),
+    Active5mBins=dcount(bin(TimeGenerated, 5m)), SampleSources=make_set(SourceIP, 6),
+    SampleVmNames=make_set(VmInstanceName, 6), QueryTypes=make_set(QueryType, 6)
+    by GCPProjectId, ParentDomain
+| where (DistinctVms <= 2 and Active5mBins >= 12) or MaxLabelLen >= 30 or DistinctSubdomains >= 25
+| order by MaxLabelLen desc, Active5mBins desc
+| take 250

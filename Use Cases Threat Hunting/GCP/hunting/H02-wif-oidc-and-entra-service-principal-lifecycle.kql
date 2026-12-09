@@ -1,0 +1,35 @@
+// REVIEW ONLY - Do not deploy, run, or schedule automatically.
+// Hunting H02: GCP Workload Identity Federation (ExchangeToken) & Entra Service Principal Lifecycle Hunt
+// Implements Essential Hunts #1 & #2: inspects AADServicePrincipalSignInLogs (AppId, ServicePrincipalId,
+// ClientCredentialType, FederatedCredentialId, ServicePrincipalCredentialKeyId, ServicePrincipalCredentialThumbprint,
+// ResourceIdentity audience, IPAddress, UserAgent) alongside GCP STS ExchangeToken (principalSubject, mapped_principal, WIF pool).
+let Lookback = 7d;
+let GcpWifActivity = GCPAuditLogs
+| where TimeGenerated > ago(Lookback)
+| extend WifSubject = tostring(AuthenticationInfo.principalSubject),
+    MappedPrincipal = tostring(Metadata.mapped_principal),
+    ActorEmail = tolower(coalesce(PrincipalEmail, tostring(AuthenticationInfo.principalEmail), "")),
+    CallerIp = tostring(RequestMetadata.callerIp),
+    CallerUa = tostring(RequestMetadata.callerSuppliedUserAgent)
+| where WifSubject startswith "principal://" or ServiceName in ("sts.googleapis.com", "iamcredentials.googleapis.com")
+| summarize GcpFirstSeen=min(TimeGenerated), GcpLastSeen=max(TimeGenerated), GcpCalls=count(),
+    StsExchangeCalls=countif(ServiceName == "sts.googleapis.com" and MethodName has "ExchangeToken"),
+    TokenMintCalls=countif(ServiceName == "iamcredentials.googleapis.com" and MethodName has "GenerateAccessToken"),
+    GcpProjects=make_set(ProjectId, 8), GcpMethods=make_set(MethodName, 10), WifPoolsOrResources=make_set(GCPResourceName, 8),
+    SampleWifSubject=take_any(WifSubject), SampleMappedPrincipal=take_any(MappedPrincipal), CallerUa=take_any(CallerUa)
+    by ActorEmail, CallerIp;
+let EntraWorkloadSignins = AADServicePrincipalSignInLogs
+| where TimeGenerated > ago(Lookback) and ResultType == "0"
+| summarize EntraSpSignins=count(), SpNames=make_set(ServicePrincipalName, 6), AppIds=make_set(AppId, 6),
+    CredTypes=make_set(ClientCredentialType, 4), KeyIds=make_set(ServicePrincipalCredentialKeyId, 6),
+    Thumbprints=make_set(ServicePrincipalCredentialThumbprint, 4), Audiences=make_set(ResourceIdentity, 6),
+    FederatedCreds=make_set(FederatedCredentialId, 6), EntraUas=make_set(UserAgent, 4)
+    by CallerIp=IPAddress;
+GcpWifActivity
+| join kind=leftouter EntraWorkloadSignins on CallerIp
+| extend CrossCloudRunnerMatch = iff(coalesce(EntraSpSignins, 0) > 0, "SharedIpWithEntraServicePrincipal", "GcpOnlyWorkloadIdentity")
+| project GcpLastSeen, ActorEmail, SampleWifSubject, SampleMappedPrincipal, CallerIp, CrossCloudRunnerMatch,
+    GcpCalls, StsExchangeCalls, TokenMintCalls, EntraSpSignins=coalesce(EntraSpSignins, 0),
+    SpNames, AppIds, CredTypes, KeyIds, Thumbprints, Audiences, FederatedCreds, WifPoolsOrResources, GcpMethods, CallerUa, EntraUas
+| order by StsExchangeCalls desc, GcpCalls desc
+| take 250
