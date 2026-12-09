@@ -1,5 +1,6 @@
 # Google Cloud Platform (GCP) Security Operations, UEBA & Multicloud Detection Pack for Microsoft Sentinel
 
+AWS to GCP to Entra ID: Catching a Cross-Cloud Attack in Microsoft Defender  https://youtu.be/gut33n_RQ20
 
 ## 1. Architecture & Multicloud Threat Coverage
 
