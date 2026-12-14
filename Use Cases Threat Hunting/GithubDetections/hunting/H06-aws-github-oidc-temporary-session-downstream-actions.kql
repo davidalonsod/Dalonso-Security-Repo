@@ -1,0 +1,21 @@
+// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.
+// H06: AWS GitHub OIDC temporary-session downstream actions
+// Links the exact STS response access-key ID to API usage. Role chaining creates a new key and requires a further STS edge; absence of that edge must not be interpreted as no downstream use.
+
+let Sessions=AWSCloudTrail
+| where TimeGenerated > ago(7d) and EventName == "AssumeRoleWithWebIdentity" and isempty(ErrorCode)
+| extend R=parse_json(ResponseElements)
+| where tostring(R.provider) == "https://token.actions.githubusercontent.com"
+    or tostring(R.provider) endswith ":oidc-provider/token.actions.githubusercontent.com"
+| project ExchangeTime=TimeGenerated,CloudScope=RecipientAccountId,AccessKey=tostring(R.credentials.accessKeyId),
+    Subject=tostring(R.subjectFromWebIdentityToken),ExchangeId=AwsEventId
+| where isnotempty(AccessKey);
+AWSCloudTrail
+| where TimeGenerated > ago(7d)
+| extend AccessKey=UserIdentityAccessKeyId,CloudScope=RecipientAccountId
+| join kind=inner Sessions on AccessKey,CloudScope
+| where TimeGenerated between (ExchangeTime .. (ExchangeTime + 1h))
+| project TimeGenerated,ExchangeId,Subject,AccessKey,EventName,EventSource,ErrorCode,SourceIpAddress,
+    NewChainedAccessKey=tostring(parse_json(ResponseElements).credentials.accessKeyId),AwsEventId
+| order by TimeGenerated desc
+| take 1000

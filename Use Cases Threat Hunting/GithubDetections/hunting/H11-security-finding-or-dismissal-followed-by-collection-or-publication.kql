@@ -1,0 +1,30 @@
+// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.
+// H11: Security finding or dismissal followed by collection or publication
+// Adds downstream repository activity to findings/dismissals instead of repeating the native generic vulnerability detector. Repository and time are the link, not proof that the same commit or leaked credential was used. Severity, workflow content and plaintext secrets are not assumed present.
+let fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {
+    GitHubAuditLogsV3_CL
+    | where TimeGenerated between (StartTime .. EndTime)
+    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),
+        IngestedTime = ingestion_time()
+    | where EventTime between (StartTime .. EndTime)
+    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),
+        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,
+        Scope = iff(isnotempty(Org), strcat("org:", tolower(Org)), strcat("enterprise:", tolower(Business))),
+        TokenHash = HashedToken,
+        EventId = iff(isnotempty(DocumentId), DocumentId,
+            hash_sha256(strcat(CreatedAt, "|", Action, "|", ActorId, "|", Org, "|", Repo, "|", RequestId)))
+    | summarize arg_max(IngestedTime, *) by EventId
+};
+
+let Findings=fn_GH_Audit(ago(7d), now())
+| where Action in ("code_scanning.alert_closed_by_user","code_scanning.alert_created","secret_scanning_alert.create",
+    "secret_scanning_alert.public_leak","repository_vulnerability_alert.dismiss")
+| where isnotempty(Repository)
+| project Org,Repository,FindingTime=EventTime,FindingAction=Action,FindingActor=Actor,FindingId=EventId,AlertNumbers;
+fn_GH_Audit(ago(7d), now())
+| where Action in ("git.clone","packages.package_published","packages.package_version_published")
+| join kind=inner Findings on Org,Repository
+| where EventTime between (FindingTime .. (FindingTime + 2h))
+| project EventTime,Org,Repository,Actor,Action,FindingTime,FindingAction,FindingActor,FindingId,AlertNumbers,EventId
+| order by EventTime desc
+| take 500

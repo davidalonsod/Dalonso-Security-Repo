@@ -1,0 +1,52 @@
+// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.
+// H18: Governance change followed by inventoried GitHub AWS federation
+// Adds accepted cloud-federation evidence to existing governance incidents, not another base membership/visibility detector. Exact issuer, role, account and opaque subject map the workload to an inventoried repo. Org/repo and time establish context, not that the human changing policy ran the workload.
+let fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {
+    GitHubAuditLogsV3_CL
+    | where TimeGenerated between (StartTime .. EndTime)
+    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),
+        IngestedTime = ingestion_time()
+    | where EventTime between (StartTime .. EndTime)
+    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),
+        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,
+        Scope = iff(isnotempty(Org), strcat("org:", tolower(Org)), strcat("enterprise:", tolower(Business))),
+        TokenHash = HashedToken,
+        EventId = iff(isnotempty(DocumentId), DocumentId,
+            hash_sha256(strcat(CreatedAt, "|", Action, "|", ActorId, "|", Org, "|", Repo, "|", RequestId)))
+    | summarize arg_max(IngestedTime, *) by EventId
+};
+
+let fn_GH_OIDCTrust = () {
+    _GetWatchlist("GitHub_OIDCTrust")
+    | summarize arg_max(TimeGenerated, *) by SearchKey
+    | where todatetime(ValidUntil) > now()
+    | project CloudProvider = tolower(tostring(CloudProvider)), CloudScope = tostring(CloudScope),
+        CloudPrincipal = tostring(CloudPrincipal), Issuer = tostring(Issuer), Subject = tostring(Subject),
+        Repository = tolower(tostring(Repository)), FederatedCredentialId = tostring(FederatedCredentialId),
+        Approved = tolower(tostring(Approved)) == "true"
+    | where Issuer == "https://token.actions.githubusercontent.com"
+        and isnotempty(CloudScope) and isnotempty(CloudPrincipal) and isnotempty(Subject)
+};
+
+let Bindings=fn_GH_OIDCTrust()
+| where CloudProvider == "aws" and isnotempty(Repository)
+| project CloudScope,CloudPrincipal,Subject,Repository;
+let Federation=AWSCloudTrail
+| where TimeGenerated > ago(7d) and EventName == "AssumeRoleWithWebIdentity" and isempty(ErrorCode)
+| extend R=parse_json(ResponseElements),P=parse_json(RequestParameters)
+| where tostring(R.provider) == "https://token.actions.githubusercontent.com"
+    or tostring(R.provider) endswith ":oidc-provider/token.actions.githubusercontent.com"
+| extend CloudScope=RecipientAccountId,CloudPrincipal=tostring(P.roleArn),Subject=tostring(R.subjectFromWebIdentityToken)
+| join kind=inner Bindings on CloudScope,CloudPrincipal,Subject
+| project FederationTime=TimeGenerated,Org=tostring(split(Repository,"/")[0]),FederatedRepository=Repository,
+    CloudPrincipal,CloudScope,Subject,CloudEventId=AwsEventId;
+fn_GH_Audit(ago(7d), now())
+| where Action in ("org.update_member","org.invite_member","org.update_default_repository_permission",
+    "private_repository_forking.enable","repo.access","org.disable_oauth_app_restrictions")
+| join kind=inner Federation on Org
+| where FederationTime between (EventTime .. (EventTime + 2h))
+    and (isempty(Repository) or Repository == FederatedRepository)
+| project EventTime,FederationTime,Org,Actor,ActorId,Action,Repository,FederatedRepository,
+    User,UserId,Permission,OldPermission,CloudScope,CloudPrincipal,Subject,EventId,CloudEventId
+| order by FederationTime desc
+| take 500

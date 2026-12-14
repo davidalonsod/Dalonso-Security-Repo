@@ -1,0 +1,29 @@
+// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.
+// H03: Observed AWS GitHub OIDC subjects including immutable and custom subjects
+// Subject values are opaque, case-sensitive strings. Do not regex-extract repositories from the legacy repo: prefix. Join to an exact inventoried subject when available.
+let fn_GH_OIDCTrust = () {
+    _GetWatchlist("GitHub_OIDCTrust")
+    | summarize arg_max(TimeGenerated, *) by SearchKey
+    | where todatetime(ValidUntil) > now()
+    | project CloudProvider = tolower(tostring(CloudProvider)), CloudScope = tostring(CloudScope),
+        CloudPrincipal = tostring(CloudPrincipal), Issuer = tostring(Issuer), Subject = tostring(Subject),
+        Repository = tolower(tostring(Repository)), FederatedCredentialId = tostring(FederatedCredentialId),
+        Approved = tolower(tostring(Approved)) == "true"
+    | where Issuer == "https://token.actions.githubusercontent.com"
+        and isnotempty(CloudScope) and isnotempty(CloudPrincipal) and isnotempty(Subject)
+};
+
+AWSCloudTrail
+| where TimeGenerated > ago(7d) and EventName == "AssumeRoleWithWebIdentity"
+| extend R=parse_json(ResponseElements),P=parse_json(RequestParameters)
+| where tostring(R.provider) == "https://token.actions.githubusercontent.com"
+    or tostring(R.provider) endswith ":oidc-provider/token.actions.githubusercontent.com"
+| extend Subject=tostring(R.subjectFromWebIdentityToken),CloudScope=RecipientAccountId,CloudPrincipal=tostring(P.roleArn)
+| join kind=leftouter (
+    fn_GH_OIDCTrust() | where CloudProvider == "aws"
+    | project CloudScope,CloudPrincipal,Subject,Repository,Approved
+  ) on CloudScope,CloudPrincipal,Subject
+| summarize FirstSeen=min(TimeGenerated),LastSeen=max(TimeGenerated),Events=count(),
+    IPs=make_set(SourceIpAddress,30),Errors=make_set(ErrorCode,20) by CloudScope,CloudPrincipal,Subject,Repository,Approved
+| order by LastSeen desc
+| take 500

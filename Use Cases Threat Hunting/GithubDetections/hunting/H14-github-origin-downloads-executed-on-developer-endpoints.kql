@@ -1,0 +1,18 @@
+// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.
+// H14: GitHub-origin downloads executed on developer endpoints
+// File-origin host and exact SHA1 link a created file to its execution. Legitimate downloads are expected. Multi-stage in-memory payloads and absent hashes are blind spots.
+
+let Downloads=DeviceFileEvents
+| extend Timestamp=TimeGenerated
+| where Timestamp > ago(7d) and ActionType == "FileCreated" and isnotempty(SHA1)
+| extend Host=tolower(tostring(parse_url(FileOriginUrl).Host))
+| where Host in ("github.com","raw.githubusercontent.com","objects.githubusercontent.com","release-assets.githubusercontent.com")
+| project DeviceId,SHA1,DownloadTime=Timestamp,FileOriginUrl;
+DeviceProcessEvents
+| extend Timestamp=TimeGenerated
+| where Timestamp > ago(7d) and isnotempty(SHA1)
+| join kind=inner Downloads on DeviceId,SHA1
+| where Timestamp between (DownloadTime .. (DownloadTime + 1h))
+| project Timestamp,DeviceId,DeviceName,FileOriginUrl,SHA1,FileName,ProcessCommandLine,InitiatingProcessFileName,ReportId
+| order by Timestamp desc
+| take 500

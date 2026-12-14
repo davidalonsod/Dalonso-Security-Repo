@@ -1,0 +1,39 @@
+// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.
+// H15: GitHub sensitive activity followed by Entra risk evidence
+// Direction-specific hunt without requiring the final persistence step in CC10. Same identity, tenant, IP and temporal order are mandatory.
+let fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {
+    GitHubAuditLogsV3_CL
+    | where TimeGenerated between (StartTime .. EndTime)
+    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),
+        IngestedTime = ingestion_time()
+    | where EventTime between (StartTime .. EndTime)
+    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),
+        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,
+        Scope = iff(isnotempty(Org), strcat("org:", tolower(Org)), strcat("enterprise:", tolower(Business))),
+        TokenHash = HashedToken,
+        EventId = iff(isnotempty(DocumentId), DocumentId,
+            hash_sha256(strcat(CreatedAt, "|", Action, "|", ActorId, "|", Org, "|", Repo, "|", RequestId)))
+    | summarize arg_max(IngestedTime, *) by EventId
+};
+
+let fn_GH_IdentityMap = () {
+    _GetWatchlist("GitHub_IdentityMap")
+    | summarize arg_max(TimeGenerated, *) by SearchKey
+    | where tolower(tostring(Enabled)) == "true" and todatetime(ValidUntil) > now()
+    | project Org = tolower(tostring(Org)), ActorId = tostring(GitHubActorId),
+        EntraUserId = tolower(tostring(EntraUserId)), EntraTenantId = tolower(tostring(EntraTenantId))
+    | where isnotempty(Org) and isnotempty(ActorId) and isnotempty(EntraUserId) and isnotempty(EntraTenantId)
+};
+
+let GH=fn_GH_Audit(ago(7d), now())
+| where Action in ("git.clone", "repo.download_zip", "repo.add_member", "repo.create_actions_secret", "repo.update_actions_secret", "org.update_actions_secret", "protected_branch.destroy", "repository_ruleset.destroy", "integration_installation.create", "public_key.create", "org.register_self_hosted_runner", "repo.register_self_hosted_runner") and isnotempty(IPAddress)
+| join kind=inner (fn_GH_IdentityMap()) on Org,ActorId
+| project GHTime=EventTime,Org,Actor,Repository,EntraUserId,EntraTenantId,GHIP=IPAddress,GHId=EventId;
+SigninLogs
+| where TimeGenerated > ago(7d) and ResultType == "0" and RiskLevelDuringSignIn in~ ("medium","high")
+| extend EntraUserId=tolower(UserId),EntraTenantId=tolower(AADTenantId)
+| join kind=inner GH on EntraUserId,EntraTenantId
+| where TimeGenerated between (GHTime .. (GHTime + 60m)) and IPAddress == GHIP
+| project TimeGenerated,GHTime,Org,Actor,Repository,EntraUserId,EntraTenantId,IPAddress,Id,GHId,RiskLevelDuringSignIn
+| order by TimeGenerated desc
+| take 500
