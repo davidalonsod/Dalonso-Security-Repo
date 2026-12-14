@@ -1,0 +1,12 @@
+// REVIEW ONLY. Do not execute without separate authorization.
+_GetWatchlist("GitHub_IdentityMap")
+| summarize arg_max(TimeGenerated,*) by SearchKey
+| extend Org=tolower(tostring(Org)), ActorId=tostring(GitHubActorId),
+    EntraTenantId=tolower(tostring(EntraTenantId)), EntraUserId=tolower(tostring(EntraUserId))
+| summarize Rows=count(), Bindings=make_set(strcat(EntraTenantId,"|",EntraUserId),100),
+    Expired=countif(todatetime(ValidUntil) <= now()), Disabled=countif(tolower(tostring(Enabled)) != "true")
+    ,InvalidExpiry=countif(isnull(todatetime(ValidUntil))),MissingEntraBinding=countif(isempty(EntraTenantId) or isempty(EntraUserId))
+    by Org,ActorId
+| extend Conflicting= array_length(Bindings) > 1, MissingIdentity=isempty(Org) or isempty(ActorId)
+| order by Conflicting desc, MissingIdentity desc
+| take 1000

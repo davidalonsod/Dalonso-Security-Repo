@@ -1,0 +1,16 @@
+// REVIEW ONLY. Do not execute without separate authorization.
+GitHubAuditLogsV3_CL
+| where TimeGenerated > ago(24h)
+| summarize Rows=count(), LastSeen=max(TimeGenerated),
+    MissingActorId=countif(isnull(ActorId)), MissingIP=countif(isempty(ActorIp)),
+    MissingTokenHash=countif(isempty(HashedToken)), MissingDocumentId=countif(isempty(DocumentId)),
+    MissingIngestionTime=countif(isnull(ingestion_time())),
+    MissingEventTime=countif(isnull(CreatedAt)),
+    CloneEvents=countif(Action == "git.clone"), JobEvents=countif(Action == "workflows.prepared_workflow_job"),
+    WebhookURLMissing=countif(Action in ("hook.create","hook.config_changed") and isempty(tostring(parse_json(Config).url))),
+    WebhookHostUnparseable=countif(Action in ("hook.create","hook.config_changed")
+        and isnotempty(tostring(parse_json(Config).url)) and isempty(tostring(parse_url(tostring(parse_json(Config).url)).Host)))
+| extend Assessment=case(Rows == 0,"NO DATA: not healthy",
+    MissingIngestionTime > 0,"BLOCKER: ingestion-time policy required",
+    CloneEvents == 0,"REVIEW: no observed clone events; verify Git-event ingestion",
+    MissingIP > 0,"REVIEW: incomplete IP evidence","Review field coverage by event type")
