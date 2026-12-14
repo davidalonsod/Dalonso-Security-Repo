@@ -1,0 +1,57 @@
+{
+  "kind": "Scheduled",
+  "properties": {
+    "displayName": "[GH-XC] GP21 GitHub bulk repository archive downloads",
+    "description": "More than five distinct repositories are downloaded as archives in an anchored rolling hour. Events are not divided by clock-hour bins; exactly five repositories do not alert.",
+    "enabled": false,
+    "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// GP21: GitHub bulk repository archive downloads\n// More than five distinct repositories are downloaded as archives in an anchored rolling hour. Events are not divided by clock-hour bins; exactly five repositories do not alert.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet Downloads=materialize(fn_GH_Audit(ago(2h), now()) | where Action == \"repo.download_zip\" and isnotempty(Repository) and isnotempty(ActorId));\nDownloads\n| project Org,ActorId,AnchorId=EventId,AnchorTime=EventTime\n| join kind=inner Downloads on Org,ActorId\n| where EventTime between (AnchorTime .. (AnchorTime + 1h))\n| summarize EventTime=max(EventTime),IngestedTime=max(IngestedTime),Actor=take_any(Actor),IPAddress=take_any(IPAddress)\n    by Org,ActorId,AnchorId,Repository\n| summarize Repositories=count(),EventTime=max(EventTime),IngestedTime=max(IngestedTime),Actor=take_any(Actor),\n    IPAddress=take_any(IPAddress),Repos=make_set(Repository,100) by Org,ActorId,AnchorId\n| where Repositories > 5\n| summarize arg_max(IngestedTime,*) by Org,ActorId\n| project EventTime,IngestedTime,EventId=AnchorId,Org,Actor,ActorId,IPAddress,Repository=tostring(Repos[0]),\n    Evidence=strcat(\"distinct_repositories=\",Repositories)\n| where IngestedTime > ago(15m)\n| extend TimeGenerated=EventTime, CorrelationKey=hash_sha256(strcat(\"GP21\", \"|\", EventId, \"|\", Org, \"|\", ActorId))\n",
+    "queryFrequency": "PT15M",
+    "queryPeriod": "PT2H",
+    "severity": "High",
+    "triggerOperator": "GreaterThan",
+    "triggerThreshold": 0,
+    "suppressionDuration": "PT1H",
+    "suppressionEnabled": false,
+    "tactics": [
+      "Collection"
+    ],
+    "techniques": [
+      "T1213.003"
+    ],
+    "eventGroupingSettings": {
+      "aggregationKind": "AlertPerResult"
+    },
+    "incidentConfiguration": {
+      "createIncident": true,
+      "groupingConfiguration": {
+        "enabled": true,
+        "reopenClosedIncident": false,
+        "lookbackDuration": "PT2H",
+        "matchingMethod": "Selected",
+        "groupByEntities": [],
+        "groupByAlertDetails": [],
+        "groupByCustomDetails": [
+          "CorrelationKey"
+        ]
+      }
+    },
+    "customDetails": {
+      "CorrelationKey": "CorrelationKey",
+      "GitHubOrg": "Org",
+      "GitHubActorId": "ActorId",
+      "Repository": "Repository",
+      "Evidence": "Evidence"
+    },
+    "entityMappings": [
+      {
+        "entityType": "IP",
+        "fieldMappings": [
+          {
+            "identifier": "Address",
+            "columnName": "IPAddress"
+          }
+        ]
+      }
+    ]
+  }
+}

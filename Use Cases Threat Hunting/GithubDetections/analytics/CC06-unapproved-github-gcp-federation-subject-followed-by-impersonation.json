@@ -1,0 +1,59 @@
+{
+  "kind": "Scheduled",
+  "properties": {
+    "displayName": "[GH-XC] CC06 Unapproved GitHub GCP federation subject followed by impersonation",
+    "description": "A GitHub-mapped GCP provider accepts a subject outside its approved inventory, then that exact mapped principal generates service-account credentials. GCP does not always log an issuer: the provider-to-issuer inventory is mandatory. Custom and immutable subjects are compared as opaque exact strings.",
+    "enabled": false,
+    "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// CC06: Unapproved GitHub GCP federation subject followed by impersonation\n// A GitHub-mapped GCP provider accepts a subject outside its approved inventory, then that exact mapped principal generates service-account credentials. GCP does not always log an issuer: the provider-to-issuer inventory is mandatory. Custom and immutable subjects are compared as opaque exact strings.\nlet fn_GH_OIDCTrust = () {\r\n    _GetWatchlist(\"GitHub_OIDCTrust\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where todatetime(ValidUntil) > now()\r\n    | project CloudProvider = tolower(tostring(CloudProvider)), CloudScope = tostring(CloudScope),\r\n        CloudPrincipal = tostring(CloudPrincipal), Issuer = tostring(Issuer), Subject = tostring(Subject),\r\n        Repository = tolower(tostring(Repository)), FederatedCredentialId = tostring(FederatedCredentialId),\r\n        Approved = tolower(tostring(Approved)) == \"true\"\r\n    | where Issuer == \"https://token.actions.githubusercontent.com\"\r\n        and isnotempty(CloudScope) and isnotempty(CloudPrincipal) and isnotempty(Subject)\r\n};\r\n\nlet Approved=fn_GH_OIDCTrust() | where CloudProvider == \"gcp\" and Approved\n| project CloudScope, CloudPrincipal, Subject;\nlet Providers=fn_GH_OIDCTrust() | where CloudProvider == \"gcp\" | distinct CloudScope, CloudPrincipal;\nlet Exchanges=GCPAuditLogs\n| where TimeGenerated > ago(2h) and ServiceName == \"sts.googleapis.com\"\n    and MethodName endswith \"ExchangeToken\" and (isnull(Status.code) or toint(Status.code) == 0)\n| project ExchangeTime=coalesce(Timestamp,TimeGenerated), ExchangeIngested=ingestion_time(), CloudScope=ProjectId,\n    CloudPrincipal=GCPResourceName, Subject=tostring(AuthenticationInfo.principalSubject),\n    MappedPrincipal=tostring(Metadata.mapped_principal), ExchangeId=InsertId\n| where isnotempty(Subject) and isnotempty(MappedPrincipal)\n| join kind=inner Providers on CloudScope, CloudPrincipal\n| join kind=leftanti Approved on CloudScope, CloudPrincipal, Subject;\nGCPAuditLogs\n| where TimeGenerated > ago(2h) and MethodName endswith \"GenerateAccessToken\"\n    and (isnull(Status.code) or toint(Status.code) == 0)\n| extend OperationIngested=ingestion_time()\n| extend MappedPrincipal=tostring(AuthenticationInfo.principalSubject)\n| where isnotempty(MappedPrincipal)\n| join kind=inner Exchanges on MappedPrincipal\n| extend EventTime=coalesce(Timestamp,TimeGenerated)\n| where EventTime between (ExchangeTime .. (ExchangeTime + 30m))\n| project EventTime, IngestedTime=max_of(OperationIngested,ExchangeIngested), EventId=InsertId,\n    Org=\"\", Actor=MappedPrincipal, ActorId=\"\", IPAddress=tostring(RequestMetadata.callerIp), Repository=\"\",\n    Evidence=strcat(\"subject=\",Subject,\"; exchange=\",ExchangeId,\"; target=\",GCPResourceName,\"; mapped=\",MappedPrincipal)\n| where IngestedTime > ago(15m)\n| extend TimeGenerated=EventTime, CorrelationKey=hash_sha256(strcat(\"CC06\", \"|\", EventId, \"|\", Org, \"|\", ActorId))\n",
+    "queryFrequency": "PT15M",
+    "queryPeriod": "PT2H",
+    "severity": "High",
+    "triggerOperator": "GreaterThan",
+    "triggerThreshold": 0,
+    "suppressionDuration": "PT1H",
+    "suppressionEnabled": false,
+    "tactics": [
+      "LateralMovement",
+      "CredentialAccess"
+    ],
+    "techniques": [
+      "T1550.001",
+      "T1098.001"
+    ],
+    "eventGroupingSettings": {
+      "aggregationKind": "AlertPerResult"
+    },
+    "incidentConfiguration": {
+      "createIncident": true,
+      "groupingConfiguration": {
+        "enabled": true,
+        "reopenClosedIncident": false,
+        "lookbackDuration": "PT2H",
+        "matchingMethod": "Selected",
+        "groupByEntities": [],
+        "groupByAlertDetails": [],
+        "groupByCustomDetails": [
+          "CorrelationKey"
+        ]
+      }
+    },
+    "customDetails": {
+      "CorrelationKey": "CorrelationKey",
+      "GitHubOrg": "Org",
+      "GitHubActorId": "ActorId",
+      "Repository": "Repository",
+      "Evidence": "Evidence"
+    },
+    "entityMappings": [
+      {
+        "entityType": "IP",
+        "fieldMappings": [
+          {
+            "identifier": "Address",
+            "columnName": "IPAddress"
+          }
+        ]
+      }
+    ]
+  }
+}

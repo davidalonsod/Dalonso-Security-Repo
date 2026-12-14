@@ -1,0 +1,68 @@
+{
+  "kind": "Scheduled",
+  "properties": {
+    "displayName": "[GH-XC] CC11 GitHub network retrieval context followed by MeshAgent installation",
+    "description": "An installer shell contacting an exact GitHub content host starts MeshAgent with an installation argument within 15 minutes. Device ID, parent PID and parent creation time link events. Legitimate remote management exists; validate authorization. No Storm-0593 attribution is made.",
+    "enabled": false,
+    "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// CC11: GitHub network retrieval context followed by MeshAgent installation\n// An installer shell contacting an exact GitHub content host starts MeshAgent with an installation argument within 15 minutes. Device ID, parent PID and parent creation time link events. Legitimate remote management exists; validate authorization. No Storm-0593 attribution is made.\n\nlet Retrieval=DeviceNetworkEvents\n| extend Timestamp=TimeGenerated\n| where Timestamp > ago(2h)\n| extend Host=tolower(tostring(parse_url(iff(RemoteUrl startswith \"http\",RemoteUrl,strcat(\"https://\",RemoteUrl))).Host))\n| where Host in (\"github.com\",\"raw.githubusercontent.com\",\"objects.githubusercontent.com\",\"release-assets.githubusercontent.com\")\n| project DeviceId, ParentId=InitiatingProcessId, ParentCreated=InitiatingProcessCreationTime,\n    DownloadTime=Timestamp, DownloadIngested=ingestion_time(), DownloadHost=Host;\nDeviceProcessEvents\n| extend Timestamp=TimeGenerated\n| where Timestamp > ago(2h)\n| extend ProcessIngested=ingestion_time()\n| where FileName in~ (\"meshagent.exe\",\"meshagent\",\"meshagent64.exe\") and ProcessCommandLine has_any (\"install\",\"fullinstall\")\n| extend ParentId=InitiatingProcessId, ParentCreated=InitiatingProcessCreationTime\n| join kind=inner Retrieval on DeviceId, ParentId, ParentCreated\n| where Timestamp between (DownloadTime .. (DownloadTime + 15m))\n| project EventTime=Timestamp, IngestedTime=max_of(ProcessIngested,DownloadIngested),\n    EventId=strcat(DeviceId,\":\",ReportId,\":\",Timestamp), Org=\"\", Actor=AccountName, ActorId=\"\",\n    IPAddress=\"\", Repository=\"\", DeviceId, DeviceName,\n    Evidence=strcat(\"host=\",DownloadHost,\"; process=\",ProcessCommandLine)\n| where IngestedTime > ago(15m)\n| extend TimeGenerated=EventTime, CorrelationKey=hash_sha256(strcat(\"CC11\", \"|\", EventId, \"|\", Org, \"|\", ActorId))\n",
+    "queryFrequency": "PT15M",
+    "queryPeriod": "PT2H",
+    "severity": "High",
+    "triggerOperator": "GreaterThan",
+    "triggerThreshold": 0,
+    "suppressionDuration": "PT1H",
+    "suppressionEnabled": false,
+    "tactics": [
+      "CommandAndControl",
+      "Persistence"
+    ],
+    "techniques": [
+      "T1219.002",
+      "T1105"
+    ],
+    "eventGroupingSettings": {
+      "aggregationKind": "AlertPerResult"
+    },
+    "incidentConfiguration": {
+      "createIncident": true,
+      "groupingConfiguration": {
+        "enabled": true,
+        "reopenClosedIncident": false,
+        "lookbackDuration": "PT2H",
+        "matchingMethod": "Selected",
+        "groupByEntities": [],
+        "groupByAlertDetails": [],
+        "groupByCustomDetails": [
+          "CorrelationKey"
+        ]
+      }
+    },
+    "customDetails": {
+      "CorrelationKey": "CorrelationKey",
+      "GitHubOrg": "Org",
+      "GitHubActorId": "ActorId",
+      "Repository": "Repository",
+      "Evidence": "Evidence"
+    },
+    "entityMappings": [
+      {
+        "entityType": "IP",
+        "fieldMappings": [
+          {
+            "identifier": "Address",
+            "columnName": "IPAddress"
+          }
+        ]
+      },
+      {
+        "entityType": "Host",
+        "fieldMappings": [
+          {
+            "identifier": "HostName",
+            "columnName": "DeviceName"
+          }
+        ]
+      }
+    ]
+  }
+}

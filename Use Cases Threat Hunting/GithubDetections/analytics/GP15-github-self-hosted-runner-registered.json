@@ -1,0 +1,57 @@
+{
+  "kind": "Scheduled",
+  "properties": {
+    "displayName": "[GH-XC] GP15 GitHub self-hosted runner registered",
+    "description": "Self-hosted or just-in-time runner registration. Confirm owner, isolation, scope and job access; registration alone does not establish compromise.",
+    "enabled": false,
+    "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// GP15: GitHub self-hosted runner registered\n// Self-hosted or just-in-time runner registration. Confirm owner, isolation, scope and job access; registration alone does not establish compromise.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nfn_GH_Audit(ago(2h), now())\n| where Action in (\"org.register_self_hosted_runner\", \"enterprise.register_self_hosted_runner\", \"repo.register_self_hosted_runner\", \"org.configure_self_hosted_jit_runner\", \"repo.configure_self_hosted_jit_runner\")\n| project EventTime, IngestedTime, EventId, Org, Actor, ActorId, IPAddress, Repository, Evidence = strcat(Action, \"; scope=\", Scope, \"; branch=\", Branch)\n| where IngestedTime > ago(15m)\n| extend TimeGenerated=EventTime, CorrelationKey=hash_sha256(strcat(\"GP15\", \"|\", EventId, \"|\", Org, \"|\", ActorId))\n",
+    "queryFrequency": "PT15M",
+    "queryPeriod": "PT2H",
+    "severity": "High",
+    "triggerOperator": "GreaterThan",
+    "triggerThreshold": 0,
+    "suppressionDuration": "PT1H",
+    "suppressionEnabled": false,
+    "tactics": [
+      "Persistence"
+    ],
+    "techniques": [
+      "T1098"
+    ],
+    "eventGroupingSettings": {
+      "aggregationKind": "AlertPerResult"
+    },
+    "incidentConfiguration": {
+      "createIncident": true,
+      "groupingConfiguration": {
+        "enabled": true,
+        "reopenClosedIncident": false,
+        "lookbackDuration": "PT2H",
+        "matchingMethod": "Selected",
+        "groupByEntities": [],
+        "groupByAlertDetails": [],
+        "groupByCustomDetails": [
+          "CorrelationKey"
+        ]
+      }
+    },
+    "customDetails": {
+      "CorrelationKey": "CorrelationKey",
+      "GitHubOrg": "Org",
+      "GitHubActorId": "ActorId",
+      "Repository": "Repository",
+      "Evidence": "Evidence"
+    },
+    "entityMappings": [
+      {
+        "entityType": "IP",
+        "fieldMappings": [
+          {
+            "identifier": "Address",
+            "columnName": "IPAddress"
+          }
+        ]
+      }
+    ]
+  }
+}

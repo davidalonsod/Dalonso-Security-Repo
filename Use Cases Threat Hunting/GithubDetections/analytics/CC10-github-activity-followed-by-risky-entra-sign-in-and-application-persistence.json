@@ -1,0 +1,72 @@
+{
+  "kind": "Scheduled",
+  "properties": {
+    "displayName": "[GH-XC] CC10 GitHub activity followed by risky Entra sign-in and application persistence",
+    "description": "Sensitive GitHub activity precedes a successful risky Entra sign-in from the same IP by the mapped identity, then that user changes application credentials. Three-stage temporal correlation supports GitHub-to-Entra investigation, not proof that GitHub issued an Entra credential.",
+    "enabled": false,
+    "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// CC10: GitHub activity followed by risky Entra sign-in and application persistence\n// Sensitive GitHub activity precedes a successful risky Entra sign-in from the same IP by the mapped identity, then that user changes application credentials. Three-stage temporal correlation supports GitHub-to-Entra investigation, not proof that GitHub issued an Entra credential.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet fn_GH_IdentityMap = () {\r\n    _GetWatchlist(\"GitHub_IdentityMap\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where tolower(tostring(Enabled)) == \"true\" and todatetime(ValidUntil) > now()\r\n    | project Org = tolower(tostring(Org)), ActorId = tostring(GitHubActorId),\r\n        EntraUserId = tolower(tostring(EntraUserId)), EntraTenantId = tolower(tostring(EntraTenantId))\r\n    | where isnotempty(Org) and isnotempty(ActorId) and isnotempty(EntraUserId) and isnotempty(EntraTenantId)\r\n};\r\n\nlet Github=fn_GH_Audit(ago(2h), now())\n| join kind=inner (fn_GH_IdentityMap()) on Org, ActorId\n| where Action in (\"git.clone\", \"repo.download_zip\", \"repo.add_member\", \"repo.create_actions_secret\", \"repo.update_actions_secret\", \"org.update_actions_secret\", \"protected_branch.destroy\", \"repository_ruleset.destroy\", \"integration_installation.create\", \"public_key.create\", \"org.register_self_hosted_runner\", \"repo.register_self_hosted_runner\") and isnotempty(IPAddress)\n| project GHTime=EventTime, GHIngested=IngestedTime, Org, Actor, ActorId, Repository, EntraUserId, EntraTenantId, GHIP=IPAddress, GHId=EventId;\nlet Signins=SigninLogs\n| where TimeGenerated > ago(2h) and ResultType == \"0\" and RiskLevelDuringSignIn in~ (\"medium\",\"high\")\n| project SigninTime=TimeGenerated, SigninIngested=ingestion_time(), EntraUserId=tolower(UserId),\n    EntraTenantId=tolower(AADTenantId), IPAddress;\nAuditLogs\n| where TimeGenerated > ago(2h) and Result =~ \"success\"\n| extend OperationIngested=ingestion_time()\n| where OperationName in~ (\"Add service principal credentials\", \"Update application - Certificates and secrets management\")\n| extend EntraUserId=tolower(tostring(InitiatedBy.user.id)), EntraTenantId=tolower(AADTenantId)\n| where isnotempty(EntraUserId)\n| join kind=inner Signins on EntraUserId, EntraTenantId\n| where TimeGenerated between (SigninTime .. (SigninTime + 30m))\n| join kind=inner Github on EntraUserId, EntraTenantId\n| where SigninTime between (GHTime .. (GHTime + 60m)) and IPAddress == GHIP\n| project EventTime=TimeGenerated, IngestedTime=max_of(OperationIngested,SigninIngested,GHIngested),\n    EventId=Id, Org, Actor, ActorId, IPAddress, Repository, EntraUserId, EntraTenantId,\n    Evidence=strcat(\"github=\",GHId,\"; persistence=\",OperationName,\"; targets=\",TargetResources)\n| where IngestedTime > ago(15m)\n| extend TimeGenerated=EventTime, CorrelationKey=hash_sha256(strcat(\"CC10\", \"|\", EventId, \"|\", Org, \"|\", ActorId))\n",
+    "queryFrequency": "PT15M",
+    "queryPeriod": "PT2H",
+    "severity": "High",
+    "triggerOperator": "GreaterThan",
+    "triggerThreshold": 0,
+    "suppressionDuration": "PT1H",
+    "suppressionEnabled": false,
+    "tactics": [
+      "LateralMovement",
+      "Persistence"
+    ],
+    "techniques": [
+      "T1078.004",
+      "T1098.001"
+    ],
+    "eventGroupingSettings": {
+      "aggregationKind": "AlertPerResult"
+    },
+    "incidentConfiguration": {
+      "createIncident": true,
+      "groupingConfiguration": {
+        "enabled": true,
+        "reopenClosedIncident": false,
+        "lookbackDuration": "PT2H",
+        "matchingMethod": "Selected",
+        "groupByEntities": [],
+        "groupByAlertDetails": [],
+        "groupByCustomDetails": [
+          "CorrelationKey"
+        ]
+      }
+    },
+    "customDetails": {
+      "CorrelationKey": "CorrelationKey",
+      "GitHubOrg": "Org",
+      "GitHubActorId": "ActorId",
+      "Repository": "Repository",
+      "Evidence": "Evidence"
+    },
+    "entityMappings": [
+      {
+        "entityType": "IP",
+        "fieldMappings": [
+          {
+            "identifier": "Address",
+            "columnName": "IPAddress"
+          }
+        ]
+      },
+      {
+        "entityType": "Account",
+        "fieldMappings": [
+          {
+            "identifier": "AadUserId",
+            "columnName": "EntraUserId"
+          },
+          {
+            "identifier": "AadTenantId",
+            "columnName": "EntraTenantId"
+          }
+        ]
+      }
+    ]
+  }
+}

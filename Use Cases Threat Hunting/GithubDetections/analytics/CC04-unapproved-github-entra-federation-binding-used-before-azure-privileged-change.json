@@ -1,0 +1,59 @@
+{
+  "kind": "Scheduled",
+  "properties": {
+    "displayName": "[GH-XC] CC04 Unapproved GitHub Entra federation binding used before Azure privileged change",
+    "description": "A successful sign-in with an inventoried, explicitly unapproved GitHub federated credential is followed by Azure privileged activity by that service principal and IP. Entra logs do not expose the original GitHub subject; attribution to a repository comes from the time-valid FIC inventory, not inferred JWT claims.",
+    "enabled": false,
+    "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// CC04: Unapproved GitHub Entra federation binding used before Azure privileged change\n// A successful sign-in with an inventoried, explicitly unapproved GitHub federated credential is followed by Azure privileged activity by that service principal and IP. Entra logs do not expose the original GitHub subject; attribution to a repository comes from the time-valid FIC inventory, not inferred JWT claims.\nlet fn_GH_OIDCTrust = () {\r\n    _GetWatchlist(\"GitHub_OIDCTrust\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where todatetime(ValidUntil) > now()\r\n    | project CloudProvider = tolower(tostring(CloudProvider)), CloudScope = tostring(CloudScope),\r\n        CloudPrincipal = tostring(CloudPrincipal), Issuer = tostring(Issuer), Subject = tostring(Subject),\r\n        Repository = tolower(tostring(Repository)), FederatedCredentialId = tostring(FederatedCredentialId),\r\n        Approved = tolower(tostring(Approved)) == \"true\"\r\n    | where Issuer == \"https://token.actions.githubusercontent.com\"\r\n        and isnotempty(CloudScope) and isnotempty(CloudPrincipal) and isnotempty(Subject)\r\n};\r\n\nlet Bindings=fn_GH_OIDCTrust()\n| where CloudProvider == \"entra\" and Approved == false and isnotempty(FederatedCredentialId)\n| project EntraTenantId=tolower(CloudScope), ServicePrincipalId=tolower(CloudPrincipal),\n    FederatedCredentialId, Repository, Subject;\nlet Signins=AADServicePrincipalSignInLogs\n| where TimeGenerated > ago(2h) and ResultType in~ (\"0\", \"Success\") and isnotempty(FederatedCredentialId)\n| project SigninTime=TimeGenerated, SigninIngested=ingestion_time(), EntraTenantId=tolower(AADTenantId),\n    ServicePrincipalId=tolower(ServicePrincipalId), FederatedCredentialId, SigninIP=IPAddress, SigninId=Id\n| join kind=inner Bindings on EntraTenantId, ServicePrincipalId, FederatedCredentialId;\nAzureActivity\n| where TimeGenerated > ago(2h) and ActivityStatusValue in~ (\"Success\",\"Succeeded\")\n| extend OperationIngested=ingestion_time()\n| where OperationNameValue in~ (\"MICROSOFT.AUTHORIZATION/ROLEASSIGNMENTS/WRITE\",\n    \"MICROSOFT.KEYVAULT/VAULTS/ACCESSPOLICIES/WRITE\", \"MICROSOFT.STORAGE/STORAGEACCOUNTS/LISTKEYS/ACTION\")\n| extend ServicePrincipalId=tolower(coalesce(tostring(Claims_d[\"http://schemas.microsoft.com/identity/claims/objectidentifier\"]),tostring(Claims_d.oid))),\n    EntraTenantId=tolower(coalesce(tostring(Claims_d[\"http://schemas.microsoft.com/identity/claims/tenantid\"]),tostring(Claims_d.tid)))\n| join kind=inner Signins on ServicePrincipalId, EntraTenantId\n| where isnotempty(CallerIpAddress) and CallerIpAddress == SigninIP\n    and TimeGenerated between (SigninTime .. (SigninTime + 30m))\n| project EventTime=TimeGenerated, IngestedTime=max_of(OperationIngested, SigninIngested),\n    EventId=EventDataId, Org=tostring(split(Repository,\"/\")[0]), Actor=ServicePrincipalId, ActorId=\"\",\n    IPAddress=CallerIpAddress, Repository, Evidence=strcat(\"fic=\", FederatedCredentialId, \"; subject_inventory=\", Subject, \"; operation=\", OperationNameValue)\n| where IngestedTime > ago(15m)\n| extend TimeGenerated=EventTime, CorrelationKey=hash_sha256(strcat(\"CC04\", \"|\", EventId, \"|\", Org, \"|\", ActorId))\n",
+    "queryFrequency": "PT15M",
+    "queryPeriod": "PT2H",
+    "severity": "High",
+    "triggerOperator": "GreaterThan",
+    "triggerThreshold": 0,
+    "suppressionDuration": "PT1H",
+    "suppressionEnabled": false,
+    "tactics": [
+      "LateralMovement",
+      "PrivilegeEscalation"
+    ],
+    "techniques": [
+      "T1550.001",
+      "T1098.003"
+    ],
+    "eventGroupingSettings": {
+      "aggregationKind": "AlertPerResult"
+    },
+    "incidentConfiguration": {
+      "createIncident": true,
+      "groupingConfiguration": {
+        "enabled": true,
+        "reopenClosedIncident": false,
+        "lookbackDuration": "PT2H",
+        "matchingMethod": "Selected",
+        "groupByEntities": [],
+        "groupByAlertDetails": [],
+        "groupByCustomDetails": [
+          "CorrelationKey"
+        ]
+      }
+    },
+    "customDetails": {
+      "CorrelationKey": "CorrelationKey",
+      "GitHubOrg": "Org",
+      "GitHubActorId": "ActorId",
+      "Repository": "Repository",
+      "Evidence": "Evidence"
+    },
+    "entityMappings": [
+      {
+        "entityType": "IP",
+        "fieldMappings": [
+          {
+            "identifier": "Address",
+            "columnName": "IPAddress"
+          }
+        ]
+      }
+    ]
+  }
+}

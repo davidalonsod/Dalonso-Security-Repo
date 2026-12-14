@@ -1,0 +1,58 @@
+{
+  "kind": "Scheduled",
+  "properties": {
+    "displayName": "[GH-XC] CC03 Concurrent GitHub token use from different IPs with sensitive follow-through",
+    "description": "The same nonempty hashed GitHub token and actor ID are observed at two different IPs within ten minutes; the later event is sensitive. NAT, approved automation and runner egress changes require investigation.",
+    "enabled": false,
+    "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// CC03: Concurrent GitHub token use from different IPs with sensitive follow-through\n// The same nonempty hashed GitHub token and actor ID are observed at two different IPs within ten minutes; the later event is sensitive. NAT, approved automation and runner egress changes require investigation.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet Events=materialize(fn_GH_Audit(ago(2h), now()) | where isnotempty(TokenHash) and isnotempty(IPAddress) and isnotempty(ActorId));\nEvents\n| project Org, ActorId, TokenHash, FirstTime=EventTime, FirstIP=IPAddress, FirstId=EventId, FirstIngested=IngestedTime\n| join kind=inner (Events | where Action in (\"git.clone\", \"repo.download_zip\", \"repo.add_member\", \"repo.create_actions_secret\", \"repo.update_actions_secret\", \"org.update_actions_secret\", \"protected_branch.destroy\", \"repository_ruleset.destroy\", \"integration_installation.create\", \"public_key.create\", \"org.register_self_hosted_runner\", \"repo.register_self_hosted_runner\")) on Org, ActorId, TokenHash\n| where EventTime between (FirstTime .. (FirstTime + 10m)) and FirstIP != IPAddress and FirstId != EventId\n| project EventTime, IngestedTime=max_of(IngestedTime, FirstIngested), EventId, Org, Actor, ActorId, IPAddress, Repository,\n    Evidence=strcat(\"token_hash=\", TokenHash, \"; first_ip=\", FirstIP, \"; first_event=\", FirstId, \"; action=\", Action)\n| where IngestedTime > ago(15m)\n| extend TimeGenerated=EventTime, CorrelationKey=hash_sha256(strcat(\"CC03\", \"|\", EventId, \"|\", Org, \"|\", ActorId))\n",
+    "queryFrequency": "PT15M",
+    "queryPeriod": "PT2H",
+    "severity": "High",
+    "triggerOperator": "GreaterThan",
+    "triggerThreshold": 0,
+    "suppressionDuration": "PT1H",
+    "suppressionEnabled": false,
+    "tactics": [
+      "CredentialAccess",
+      "LateralMovement"
+    ],
+    "techniques": [
+      "T1550.001"
+    ],
+    "eventGroupingSettings": {
+      "aggregationKind": "AlertPerResult"
+    },
+    "incidentConfiguration": {
+      "createIncident": true,
+      "groupingConfiguration": {
+        "enabled": true,
+        "reopenClosedIncident": false,
+        "lookbackDuration": "PT2H",
+        "matchingMethod": "Selected",
+        "groupByEntities": [],
+        "groupByAlertDetails": [],
+        "groupByCustomDetails": [
+          "CorrelationKey"
+        ]
+      }
+    },
+    "customDetails": {
+      "CorrelationKey": "CorrelationKey",
+      "GitHubOrg": "Org",
+      "GitHubActorId": "ActorId",
+      "Repository": "Repository",
+      "Evidence": "Evidence"
+    },
+    "entityMappings": [
+      {
+        "entityType": "IP",
+        "fieldMappings": [
+          {
+            "identifier": "Address",
+            "columnName": "IPAddress"
+          }
+        ]
+      }
+    ]
+  }
+}
