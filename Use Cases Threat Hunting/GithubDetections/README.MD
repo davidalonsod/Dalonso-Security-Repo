@@ -1,5 +1,7 @@
 # Complete GitHub production detection library
 
+From sign-in to secret. How to detect GitHub attacks that pivot into Azure, AWS and GCP https://youtu.be/6pZTyplCAbs
+
 This folder contains the **full 41 analytic rules and 18 hunting queries**, not just the smaller demos elsewhere in this repository.
 
 The pack helps a SOC investigate GitHub account compromise, CI/CD trust changes, credential abuse and movement between **Microsoft Entra ID, GitHub, Azure, AWS and GCP**. It combines source-specific detections with explicitly mapped identities, federation subjects and cloud session evidence.
