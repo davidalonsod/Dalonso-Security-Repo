@@ -1,0 +1,406 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.1.0.0",
+  "metadata": {
+    "description": "Hunting library only. Saves queries but does not execute them, create analytics rules, or satisfy source prerequisites."
+  },
+  "parameters": {
+    "workspaceName": {
+      "type": "string",
+      "minLength": 1,
+      "metadata": {
+        "description": "Existing Sentinel workspace in the target resource group."
+      }
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/1824d8bf-0b2c-50f5-b02a-7a59bde18e33',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H01",
+        "sourceFile": "hunting/H01-mapped-entra-and-github-identity-timeline.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H01 Mapped Entra and GitHub identity timeline",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H01: Mapped Entra and GitHub identity timeline\n// Explicit ID mapping, tenant scope and ordered source evidence. This is a timeline, not a directional attack assertion.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet fn_GH_IdentityMap = () {\r\n    _GetWatchlist(\"GitHub_IdentityMap\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where tolower(tostring(Enabled)) == \"true\" and todatetime(ValidUntil) > now()\r\n    | project Org = tolower(tostring(Org)), ActorId = tostring(GitHubActorId),\r\n        EntraUserId = tolower(tostring(EntraUserId)), EntraTenantId = tolower(tostring(EntraTenantId))\r\n    | where isnotempty(Org) and isnotempty(ActorId) and isnotempty(EntraUserId) and isnotempty(EntraTenantId)\r\n};\r\n\nlet Map=materialize(fn_GH_IdentityMap());\nlet GH=fn_GH_Audit(ago(7d), now())\n| join kind=inner Map on Org,ActorId\n| project EventTime,Platform=\"GitHub\",EntraUserId,EntraTenantId,Org,ActorId,Action,IPAddress,Repository,EventId;\nlet Entra=SigninLogs\n| where TimeGenerated > ago(7d)\n| extend EntraUserId=tolower(UserId),EntraTenantId=tolower(AADTenantId)\n| join kind=inner Map on EntraUserId,EntraTenantId\n| project EventTime=TimeGenerated,Platform=\"Entra\",EntraUserId,EntraTenantId,Org,ActorId,\n    Action=strcat(\"signin:\",ResultType,\":\",RiskLevelDuringSignIn),IPAddress,Repository=\"\",EventId=Id;\nunion GH,Entra\n| order by EventTime desc\n| take 1000\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H01: Mapped Entra and GitHub identity timeline. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/16f5198c-c1d7-53e7-aec4-ae59198db854',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H02",
+        "sourceFile": "hunting/H02-github-token-and-api-client-evidence.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H02 GitHub token and API client evidence",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H02: GitHub token and API client evidence\n// Inspect hashed-token, access type, request ID, IP and user agent on sensitive events. Missing hashes are not treated as distinct legitimate sessions.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nfn_GH_Audit(ago(7d), now())\n| where Action in (\"git.clone\", \"repo.download_zip\", \"repo.add_member\", \"repo.create_actions_secret\", \"repo.update_actions_secret\", \"org.update_actions_secret\", \"protected_branch.destroy\", \"repository_ruleset.destroy\", \"integration_installation.create\", \"public_key.create\", \"org.register_self_hosted_runner\", \"repo.register_self_hosted_runner\")\n| summarize FirstSeen=min(EventTime),LastSeen=max(EventTime),Events=count(),\n    IPs=make_set(IPAddress,50),Agents=make_set(UserAgent,20),Repos=make_set(Repository,100)\n    by Org,ActorId,Actor,TokenHash,ProgrammaticAccessType\n| extend TokenEvidence=iff(isempty(TokenHash),\"MISSING: cannot establish same-token use\",\"hash available\")\n| order by LastSeen desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H02: GitHub token and API client evidence. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/ba2f605e-15da-5760-be54-b802af716913',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H03",
+        "sourceFile": "hunting/H03-observed-aws-github-oidc-subjects-including-immutable-and-custom-subjects.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H03 Observed AWS GitHub OIDC subjects including immutable and custom subjects",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H03: Observed AWS GitHub OIDC subjects including immutable and custom subjects\n// Subject values are opaque, case-sensitive strings. Do not regex-extract repositories from the legacy repo: prefix. Join to an exact inventoried subject when available.\nlet fn_GH_OIDCTrust = () {\r\n    _GetWatchlist(\"GitHub_OIDCTrust\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where todatetime(ValidUntil) > now()\r\n    | project CloudProvider = tolower(tostring(CloudProvider)), CloudScope = tostring(CloudScope),\r\n        CloudPrincipal = tostring(CloudPrincipal), Issuer = tostring(Issuer), Subject = tostring(Subject),\r\n        Repository = tolower(tostring(Repository)), FederatedCredentialId = tostring(FederatedCredentialId),\r\n        Approved = tolower(tostring(Approved)) == \"true\"\r\n    | where Issuer == \"https://token.actions.githubusercontent.com\"\r\n        and isnotempty(CloudScope) and isnotempty(CloudPrincipal) and isnotempty(Subject)\r\n};\r\n\nAWSCloudTrail\n| where TimeGenerated > ago(7d) and EventName == \"AssumeRoleWithWebIdentity\"\n| extend R=parse_json(ResponseElements),P=parse_json(RequestParameters)\n| where tostring(R.provider) == \"https://token.actions.githubusercontent.com\"\n    or tostring(R.provider) endswith \":oidc-provider/token.actions.githubusercontent.com\"\n| extend Subject=tostring(R.subjectFromWebIdentityToken),CloudScope=RecipientAccountId,CloudPrincipal=tostring(P.roleArn)\n| join kind=leftouter (\n    fn_GH_OIDCTrust() | where CloudProvider == \"aws\"\n    | project CloudScope,CloudPrincipal,Subject,Repository,Approved\n  ) on CloudScope,CloudPrincipal,Subject\n| summarize FirstSeen=min(TimeGenerated),LastSeen=max(TimeGenerated),Events=count(),\n    IPs=make_set(SourceIpAddress,30),Errors=make_set(ErrorCode,20) by CloudScope,CloudPrincipal,Subject,Repository,Approved\n| order by LastSeen desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H03: Observed AWS GitHub OIDC subjects including immutable and custom subjects. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/f35aa16f-c80b-5661-bea3-af7a42aae53f',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H04",
+        "sourceFile": "hunting/H04-entra-application-credential-change-against-github-federation-inventory.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H04 Entra application credential change against GitHub federation inventory",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H04: Entra application credential change against GitHub federation inventory\n// Target application object IDs and service principal object IDs are different. This hunt matches only the service-principal target inventory; application-object changes need a separately verified app-to-SP inventory.\nlet fn_GH_OIDCTrust = () {\r\n    _GetWatchlist(\"GitHub_OIDCTrust\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where todatetime(ValidUntil) > now()\r\n    | project CloudProvider = tolower(tostring(CloudProvider)), CloudScope = tostring(CloudScope),\r\n        CloudPrincipal = tostring(CloudPrincipal), Issuer = tostring(Issuer), Subject = tostring(Subject),\r\n        Repository = tolower(tostring(Repository)), FederatedCredentialId = tostring(FederatedCredentialId),\r\n        Approved = tolower(tostring(Approved)) == \"true\"\r\n    | where Issuer == \"https://token.actions.githubusercontent.com\"\r\n        and isnotempty(CloudScope) and isnotempty(CloudPrincipal) and isnotempty(Subject)\r\n};\r\n\nlet Trust=fn_GH_OIDCTrust() | where CloudProvider == \"entra\"\n| project EntraTenantId=tolower(CloudScope),TargetId=tolower(CloudPrincipal),Repository,FederatedCredentialId,Subject,Approved;\nAuditLogs\n| where TimeGenerated > ago(7d)\n| where OperationName has_any (\"credential\",\"federated\")\n| mv-expand Target=TargetResources\n| extend TargetId=tolower(tostring(Target.id)),EntraTenantId=tolower(AADTenantId)\n| join kind=inner Trust on EntraTenantId,TargetId\n| project TimeGenerated,Id,OperationName,Result,InitiatedBy,Target,Repository,FederatedCredentialId,Subject,Approved\n| order by TimeGenerated desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H04: Entra application credential change against GitHub federation inventory. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/98400faf-7950-56b1-8893-fdc7a1aee6e9',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H05",
+        "sourceFile": "hunting/H05-gcp-github-federation-delegation-and-secret-access-evidence.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H05 GCP GitHub federation delegation and secret access evidence",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H05: GCP GitHub federation delegation and secret access evidence\n// Only providers inventoried as GitHub are included. An exact delegation principal links the later secret read, including across projects. Absence of delegation evidence is a coverage gap, not proof of no abuse.\nlet fn_GH_OIDCTrust = () {\r\n    _GetWatchlist(\"GitHub_OIDCTrust\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where todatetime(ValidUntil) > now()\r\n    | project CloudProvider = tolower(tostring(CloudProvider)), CloudScope = tostring(CloudScope),\r\n        CloudPrincipal = tostring(CloudPrincipal), Issuer = tostring(Issuer), Subject = tostring(Subject),\r\n        Repository = tolower(tostring(Repository)), FederatedCredentialId = tostring(FederatedCredentialId),\r\n        Approved = tolower(tostring(Approved)) == \"true\"\r\n    | where Issuer == \"https://token.actions.githubusercontent.com\"\r\n        and isnotempty(CloudScope) and isnotempty(CloudPrincipal) and isnotempty(Subject)\r\n};\r\n\nlet Providers=fn_GH_OIDCTrust() | where CloudProvider == \"gcp\" | distinct CloudScope,CloudPrincipal;\nlet Exchanges=GCPAuditLogs\n| where TimeGenerated > ago(7d) and ServiceName == \"sts.googleapis.com\" and MethodName endswith \"ExchangeToken\"\n| where isnull(Status.code) or toint(Status.code) == 0\n| extend CloudScope=ProjectId,CloudPrincipal=GCPResourceName\n| join kind=inner Providers on CloudScope,CloudPrincipal\n| project ExchangeTime=coalesce(Timestamp,TimeGenerated),CloudScope,\n    MappedPrincipal=tostring(Metadata.mapped_principal),Subject=tostring(AuthenticationInfo.principalSubject)\n| where isnotempty(MappedPrincipal);\nGCPAuditLogs\n| where TimeGenerated > ago(7d) and ServiceName == \"secretmanager.googleapis.com\" and MethodName endswith \"AccessSecretVersion\"\n| extend SecretTime=coalesce(Timestamp,TimeGenerated)\n| mv-expand Delegation=AuthenticationInfo.serviceAccountDelegationInfo\n| extend MappedPrincipal=tostring(Delegation.principalSubject)\n| where isnotempty(MappedPrincipal)\n| join kind=inner Exchanges on MappedPrincipal\n| where SecretTime between (ExchangeTime .. (ExchangeTime + 60m))\n| project SecretTime,ExchangeTime,Subject,MappedPrincipal,PrincipalEmail,GCPResourceName,Status,Delegation\n| order by SecretTime desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H05: GCP GitHub federation delegation and secret access evidence. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/6849563a-fdc6-5bb1-a186-5a44a0e37750',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H06",
+        "sourceFile": "hunting/H06-aws-github-oidc-temporary-session-downstream-actions.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H06 AWS GitHub OIDC temporary-session downstream actions",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H06: AWS GitHub OIDC temporary-session downstream actions\n// Links the exact STS response access-key ID to API usage. Role chaining creates a new key and requires a further STS edge; absence of that edge must not be interpreted as no downstream use.\n\nlet Sessions=AWSCloudTrail\n| where TimeGenerated > ago(7d) and EventName == \"AssumeRoleWithWebIdentity\" and isempty(ErrorCode)\n| extend R=parse_json(ResponseElements)\n| where tostring(R.provider) == \"https://token.actions.githubusercontent.com\"\n    or tostring(R.provider) endswith \":oidc-provider/token.actions.githubusercontent.com\"\n| project ExchangeTime=TimeGenerated,CloudScope=RecipientAccountId,AccessKey=tostring(R.credentials.accessKeyId),\n    Subject=tostring(R.subjectFromWebIdentityToken),ExchangeId=AwsEventId\n| where isnotempty(AccessKey);\nAWSCloudTrail\n| where TimeGenerated > ago(7d)\n| extend AccessKey=UserIdentityAccessKeyId,CloudScope=RecipientAccountId\n| join kind=inner Sessions on AccessKey,CloudScope\n| where TimeGenerated between (ExchangeTime .. (ExchangeTime + 1h))\n| project TimeGenerated,ExchangeId,Subject,AccessKey,EventName,EventSource,ErrorCode,SourceIpAddress,\n    NewChainedAccessKey=tostring(parse_json(ResponseElements).credentials.accessKeyId),AwsEventId\n| order by TimeGenerated desc\n| take 1000\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H06: AWS GitHub OIDC temporary-session downstream actions. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/32105ac4-bbfd-5631-be3a-22eb3fefedef',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H07",
+        "sourceFile": "hunting/H07-new-self-hosted-runner-and-prepared-job-evidence.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H07 New self-hosted runner and prepared job evidence",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H07: New self-hosted runner and prepared job evidence\n// Runner ID, organization and time link registration to later jobs. Runner names alone are not stable identities. secrets_passed is enrichment, not proof that secrets were stolen.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet Registered=fn_GH_Audit(ago(7d), now())\n| where Action in (\"org.register_self_hosted_runner\",\"repo.register_self_hosted_runner\",\n    \"org.configure_self_hosted_jit_runner\",\"repo.configure_self_hosted_jit_runner\")\n| where isnotnull(RunnerId)\n| project Org,RunnerId,RegisteredTime=EventTime,RegistrationId=EventId;\nfn_GH_Audit(ago(7d), now())\n| where Action == \"workflows.prepared_workflow_job\" and isnotnull(RunnerId)\n| join kind=inner Registered on Org,RunnerId\n| where EventTime between (RegisteredTime .. (RegisteredTime + 2h))\n| project EventTime,RegistrationId,Org,Repository,Actor,RunnerId,RunnerName,WorkflowRunId,SecretsPassed\n| order by EventTime desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H07: New self-hosted runner and prepared job evidence. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/72fef08d-0211-5b3d-bc84-07cf0c6cf1c6',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H08",
+        "sourceFile": "hunting/H08-workflow-job-secret-exposure-enrichment.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H08 Workflow job secret exposure enrichment",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H08: Workflow job secret exposure enrichment\n// Lists prepared jobs with populated secret-name metadata; values are never collected by this pack. Use authorized-run and workflow inventories to investigate novelty. This audit event does not include workflow YAML.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nfn_GH_Audit(ago(7d), now())\n| where Action == \"workflows.prepared_workflow_job\" and isnotempty(SecretsPassed)\n| project EventTime,Org,Repository,Actor,WorkflowRunId,WorkflowId,RunnerId,RunnerName,SecretsPassed,HeadSha,HeadBranch,EventId\n| order by EventTime desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H08: Workflow job secret exposure enrichment. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/8fd12be7-668f-5529-9ecd-44af5a610107',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H09",
+        "sourceFile": "hunting/H09-webhook-destination-visibility-and-configuration-evidence.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H09 Webhook destination visibility and configuration evidence",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H09: Webhook destination visibility and configuration evidence\n// Includes missing/redacted URL evidence, which the unapproved-host analytic cannot assess.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nfn_GH_Audit(ago(7d), now())\n| where Action in (\"hook.create\",\"hook.config_changed\",\"hook.events_changed\",\"hook.active_changed\")\n| extend Destination=tostring(parse_json(Config).url)\n| extend DestinationHost=tostring(parse_url(Destination).Host)\n| extend Visibility=case(isempty(Destination),\"MISSING OR REDACTED\",isempty(DestinationHost),\"UNPARSEABLE HOST\",\"observable\")\n| project EventTime,Org,Actor,HookId,Action,DestinationHost,Visibility,Config,ConfigWas,EventId\n| order by EventTime desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H09: Webhook destination visibility and configuration evidence. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/bc048716-faa5-5834-9042-70753535664b',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H10",
+        "sourceFile": "hunting/H10-protection-change-followed-by-package-publication.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H10 Protection change followed by package publication",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H10: Protection change followed by package publication\n// Adds downstream package impact to a protection-drift alert. It is not a second scheduled detector for the same control change.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet Drift=fn_GH_Audit(ago(7d), now())\n| where Action in (\"protected_branch.destroy\",\"repository_ruleset.destroy\",\"repository_secret_scanning.disable\")\n| where isnotempty(Repository)\n| project Org,Repository,DriftTime=EventTime,DriftAction=Action,DriftActor=Actor,DriftId=EventId;\nfn_GH_Audit(ago(7d), now())\n| where Action in (\"packages.package_published\",\"packages.package_version_published\")\n| join kind=inner Drift on Org,Repository\n| where EventTime between (DriftTime .. (DriftTime + 2h))\n| project EventTime,Org,Repository,Actor,Action,DriftTime,DriftAction,DriftActor,DriftId,EventId\n| order by EventTime desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H10: Protection change followed by package publication. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/d3c78bd9-1c88-54ea-a8ac-059ab1ba548d',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H11",
+        "sourceFile": "hunting/H11-security-finding-or-dismissal-followed-by-collection-or-publication.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H11 Security finding or dismissal followed by collection or publication",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H11: Security finding or dismissal followed by collection or publication\n// Adds downstream repository activity to findings/dismissals instead of repeating the native generic vulnerability detector. Repository and time are the link, not proof that the same commit or leaked credential was used. Severity, workflow content and plaintext secrets are not assumed present.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet Findings=fn_GH_Audit(ago(7d), now())\n| where Action in (\"code_scanning.alert_closed_by_user\",\"code_scanning.alert_created\",\"secret_scanning_alert.create\",\n    \"secret_scanning_alert.public_leak\",\"repository_vulnerability_alert.dismiss\")\n| where isnotempty(Repository)\n| project Org,Repository,FindingTime=EventTime,FindingAction=Action,FindingActor=Actor,FindingId=EventId,AlertNumbers;\nfn_GH_Audit(ago(7d), now())\n| where Action in (\"git.clone\",\"packages.package_published\",\"packages.package_version_published\")\n| join kind=inner Findings on Org,Repository\n| where EventTime between (FindingTime .. (FindingTime + 2h))\n| project EventTime,Org,Repository,Actor,Action,FindingTime,FindingAction,FindingActor,FindingId,AlertNumbers,EventId\n| order by EventTime desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H11: Security finding or dismissal followed by collection or publication. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/4c32cdd7-46ec-530a-934b-a9241699fb39',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H12",
+        "sourceFile": "hunting/H12-developer-endpoint-workflow-file-modifications.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H12 Developer endpoint workflow file modifications",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H12: Developer endpoint workflow file modifications\n// All observed workflow-file writes with initiating process. File content and malicious semantics are not visible in DeviceFileEvents.\n\nDeviceFileEvents\n| extend Timestamp=TimeGenerated\n| where Timestamp > ago(7d) and ActionType in (\"FileCreated\",\"FileModified\",\"FileRenamed\")\n| where FolderPath contains @\".github\\workflows\" or FolderPath contains \".github/workflows\"\n| project Timestamp,DeviceId,DeviceName,FolderPath,FileName,SHA1,InitiatingProcessFileName,InitiatingProcessCommandLine,ReportId\n| order by Timestamp desc\n| take 1000\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H12: Developer endpoint workflow file modifications. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/53c11261-721f-551d-bf65-d7a51f1b4111',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H13",
+        "sourceFile": "hunting/H13-credential-oriented-developer-process-commands.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H13 Credential-oriented developer process commands",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H13: Credential-oriented developer process commands\n// Behavioral candidates for package/job-test and infostealer investigations. Command-line references do not establish that a file was read. Parent and process provenance must be reviewed.\n\nDeviceProcessEvents\n| extend Timestamp=TimeGenerated\n| where Timestamp > ago(7d)\n| where ProcessCommandLine contains \".git-credentials\" or ProcessCommandLine contains \"hosts.yml\"\n    or ProcessCommandLine contains \".aws/credentials\" or ProcessCommandLine contains \"application_default_credentials.json\"\n| project Timestamp,DeviceId,DeviceName,AccountName,FileName,ProcessCommandLine,InitiatingProcessFileName,InitiatingProcessCommandLine,ReportId\n| order by Timestamp desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H13: Credential-oriented developer process commands. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/2650d6f6-c8c3-5dc7-87d2-a34c9085eba8',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H14",
+        "sourceFile": "hunting/H14-github-origin-downloads-executed-on-developer-endpoints.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H14 GitHub-origin downloads executed on developer endpoints",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H14: GitHub-origin downloads executed on developer endpoints\n// File-origin host and exact SHA1 link a created file to its execution. Legitimate downloads are expected. Multi-stage in-memory payloads and absent hashes are blind spots.\n\nlet Downloads=DeviceFileEvents\n| extend Timestamp=TimeGenerated\n| where Timestamp > ago(7d) and ActionType == \"FileCreated\" and isnotempty(SHA1)\n| extend Host=tolower(tostring(parse_url(FileOriginUrl).Host))\n| where Host in (\"github.com\",\"raw.githubusercontent.com\",\"objects.githubusercontent.com\",\"release-assets.githubusercontent.com\")\n| project DeviceId,SHA1,DownloadTime=Timestamp,FileOriginUrl;\nDeviceProcessEvents\n| extend Timestamp=TimeGenerated\n| where Timestamp > ago(7d) and isnotempty(SHA1)\n| join kind=inner Downloads on DeviceId,SHA1\n| where Timestamp between (DownloadTime .. (DownloadTime + 1h))\n| project Timestamp,DeviceId,DeviceName,FileOriginUrl,SHA1,FileName,ProcessCommandLine,InitiatingProcessFileName,ReportId\n| order by Timestamp desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H14: GitHub-origin downloads executed on developer endpoints. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/bf2880e5-0cc5-5253-9c7d-6fe995f72881',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H15",
+        "sourceFile": "hunting/H15-github-sensitive-activity-followed-by-entra-risk-evidence.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H15 GitHub sensitive activity followed by Entra risk evidence",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H15: GitHub sensitive activity followed by Entra risk evidence\n// Direction-specific hunt without requiring the final persistence step in CC10. Same identity, tenant, IP and temporal order are mandatory.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet fn_GH_IdentityMap = () {\r\n    _GetWatchlist(\"GitHub_IdentityMap\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where tolower(tostring(Enabled)) == \"true\" and todatetime(ValidUntil) > now()\r\n    | project Org = tolower(tostring(Org)), ActorId = tostring(GitHubActorId),\r\n        EntraUserId = tolower(tostring(EntraUserId)), EntraTenantId = tolower(tostring(EntraTenantId))\r\n    | where isnotempty(Org) and isnotempty(ActorId) and isnotempty(EntraUserId) and isnotempty(EntraTenantId)\r\n};\r\n\nlet GH=fn_GH_Audit(ago(7d), now())\n| where Action in (\"git.clone\", \"repo.download_zip\", \"repo.add_member\", \"repo.create_actions_secret\", \"repo.update_actions_secret\", \"org.update_actions_secret\", \"protected_branch.destroy\", \"repository_ruleset.destroy\", \"integration_installation.create\", \"public_key.create\", \"org.register_self_hosted_runner\", \"repo.register_self_hosted_runner\") and isnotempty(IPAddress)\n| join kind=inner (fn_GH_IdentityMap()) on Org,ActorId\n| project GHTime=EventTime,Org,Actor,Repository,EntraUserId,EntraTenantId,GHIP=IPAddress,GHId=EventId;\nSigninLogs\n| where TimeGenerated > ago(7d) and ResultType == \"0\" and RiskLevelDuringSignIn in~ (\"medium\",\"high\")\n| extend EntraUserId=tolower(UserId),EntraTenantId=tolower(AADTenantId)\n| join kind=inner GH on EntraUserId,EntraTenantId\n| where TimeGenerated between (GHTime .. (GHTime + 60m)) and IPAddress == GHIP\n| project TimeGenerated,GHTime,Org,Actor,Repository,EntraUserId,EntraTenantId,IPAddress,Id,GHId,RiskLevelDuringSignIn\n| order by TimeGenerated desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H15: GitHub sensitive activity followed by Entra risk evidence. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/b54658b5-9a5f-5b73-ba53-50ff8f68126e',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H16",
+        "sourceFile": "hunting/H16-private-repository-clone-collection-without-a-preceding-token-grant.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H16 Private repository clone collection without a preceding token grant",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H16: Private repository clone collection without a preceding token grant\n// Threshold hunt for collection not visible through PAT-grant correlation. Exact distinct counting; more than five in a rolling hour, including clock-hour boundaries. No dormant-account or infrequent-country detector is duplicated.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet Clones=materialize(fn_GH_Audit(ago(7d), now()) | where Action == \"git.clone\" and PublicRepo == false and isnotempty(Repository) and isnotempty(ActorId));\nClones\n| project Org,ActorId,AnchorId=EventId,AnchorTime=EventTime\n| join kind=inner Clones on Org,ActorId\n| where EventTime between (AnchorTime .. (AnchorTime + 1h))\n| summarize LastSeen=max(EventTime),Actor=take_any(Actor),IPs=make_set(IPAddress,20) by Org,ActorId,AnchorId,Repository\n| summarize DistinctRepos=count(),LastSeen=max(LastSeen),Actor=take_any(Actor),Repos=make_set(Repository,100) by Org,ActorId,AnchorId\n| where DistinctRepos > 5\n| summarize arg_max(DistinctRepos,*) by Org,ActorId\n| order by LastSeen desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H16: Private repository clone collection without a preceding token grant. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/f4fb790d-5f8e-5eb3-90a2-c8afa508d4de',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H17",
+        "sourceFile": "hunting/H17-unmapped-secret-read-followed-by-github-activity-from-the-same-ip.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H17 Unmapped secret read followed by GitHub activity from the same IP",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H17: Unmapped secret read followed by GitHub activity from the same IP\n// LOW CONFIDENCE IP-ONLY hunt, deliberately not an analytic rule. Shared NAT, proxies, runners and unrelated users cause collisions. Verify secret ownership and identity before escalation.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet Reads=union (AWSCloudTrail\n| where TimeGenerated > ago(2h) and EventName == \"GetSecretValue\" and isempty(ErrorCode)\n| project ReadTime=TimeGenerated, ReadIngested=ingestion_time(), CloudScope=RecipientAccountId,\n    SecretResource=tostring(parse_json(RequestParameters).secretId), ReadIP=SourceIpAddress,\n    CloudActor=UserIdentityArn, ReadId=AwsEventId | extend Platform=\"AWS\"),\n    (GCPAuditLogs\n| where TimeGenerated > ago(2h) and ServiceName == \"secretmanager.googleapis.com\"\n    and MethodName endswith \"AccessSecretVersion\" and (isnull(Status.code) or toint(Status.code) == 0)\n| project ReadTime=coalesce(Timestamp,TimeGenerated), ReadIngested=ingestion_time(), CloudScope=ProjectId,\n    SecretResource=replace_regex(GCPResourceName,@\"/versions/[^/]+$\",\"\"),\n    ReadIP=tostring(RequestMetadata.callerIp), CloudActor=PrincipalEmail, ReadId=InsertId | extend Platform=\"GCP\"),\n    (AZKVAuditLogs\n| where TimeGenerated > ago(2h) and OperationName == \"SecretGet\" and HttpStatusCode between (200 .. 299)\n| project ReadTime=TimeGenerated, ReadIngested=ingestion_time(), CloudScope=tolower(_ResourceId),\n    SecretResource=extract(@\"(?i)^(https://[^/]+/secrets/[^/?]+)\",1,RequestUri),\n    ReadIP=CallerIpAddress, CloudActor=tostring(Identity), ReadId=CorrelationId | extend Platform=\"Azure\")\n| where isnotempty(ReadIP);\nfn_GH_Audit(ago(2h),now())\n| where Action in (\"git.clone\", \"repo.download_zip\", \"repo.add_member\", \"repo.create_actions_secret\", \"repo.update_actions_secret\", \"org.update_actions_secret\", \"protected_branch.destroy\", \"repository_ruleset.destroy\", \"integration_installation.create\", \"public_key.create\", \"org.register_self_hosted_runner\", \"repo.register_self_hosted_runner\") and isnotempty(IPAddress)\n| join kind=inner Reads on $left.IPAddress == $right.ReadIP\n| where EventTime between (ReadTime .. (ReadTime + 30m))\n| project EventTime,ReadTime,Platform,CloudActor,SecretResource,Org,Actor,ActorId,IPAddress,Action,Repository,ReadId,EventId\n| order by EventTime desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H17: Unmapped secret read followed by GitHub activity from the same IP. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/savedSearches",
+      "apiVersion": "2020-08-01",
+      "name": "[format('{0}/3b4621de-135d-5253-8d1f-97bcdb72ee5f',parameters('workspaceName'))]",
+      "metadata": {
+        "sourceHuntId": "H18",
+        "sourceFile": "hunting/H18-governance-change-followed-by-inventoried-github-aws-federation.kql"
+      },
+      "properties": {
+        "category": "Hunting Queries",
+        "displayName": "[GH-XC] H18 Governance change followed by inventoried GitHub AWS federation",
+        "query": "// REVIEW ONLY. Saved for review; do not execute, deploy, or schedule without separate authorization.\n// H18: Governance change followed by inventoried GitHub AWS federation\n// Adds accepted cloud-federation evidence to existing governance incidents, not another base membership/visibility detector. Exact issuer, role, account and opaque subject map the workload to an inventoried repo. Org/repo and time establish context, not that the human changing policy ran the workload.\nlet fn_GH_Audit = (StartTime:datetime, EndTime:datetime) {\r\n    GitHubAuditLogsV3_CL\r\n    | where TimeGenerated between (StartTime .. EndTime)\r\n    | extend EventTime = coalesce(unixtime_milliseconds_todatetime(CreatedAt), TimeGenerated),\r\n        IngestedTime = ingestion_time()\r\n    | where EventTime between (StartTime .. EndTime)\r\n    | extend Org = tolower(Org), Repository = tolower(coalesce(Repo, Repository)),\r\n        ActorId = tostring(tolong(ActorId)), Actor = tolower(Actor), IPAddress = ActorIp,\r\n        Scope = iff(isnotempty(Org), strcat(\"org:\", tolower(Org)), strcat(\"enterprise:\", tolower(Business))),\r\n        TokenHash = HashedToken,\r\n        EventId = iff(isnotempty(DocumentId), DocumentId,\r\n            hash_sha256(strcat(CreatedAt, \"|\", Action, \"|\", ActorId, \"|\", Org, \"|\", Repo, \"|\", RequestId)))\r\n    | summarize arg_max(IngestedTime, *) by EventId\r\n};\r\n\nlet fn_GH_OIDCTrust = () {\r\n    _GetWatchlist(\"GitHub_OIDCTrust\")\r\n    | summarize arg_max(TimeGenerated, *) by SearchKey\r\n    | where todatetime(ValidUntil) > now()\r\n    | project CloudProvider = tolower(tostring(CloudProvider)), CloudScope = tostring(CloudScope),\r\n        CloudPrincipal = tostring(CloudPrincipal), Issuer = tostring(Issuer), Subject = tostring(Subject),\r\n        Repository = tolower(tostring(Repository)), FederatedCredentialId = tostring(FederatedCredentialId),\r\n        Approved = tolower(tostring(Approved)) == \"true\"\r\n    | where Issuer == \"https://token.actions.githubusercontent.com\"\r\n        and isnotempty(CloudScope) and isnotempty(CloudPrincipal) and isnotempty(Subject)\r\n};\r\n\nlet Bindings=fn_GH_OIDCTrust()\n| where CloudProvider == \"aws\" and isnotempty(Repository)\n| project CloudScope,CloudPrincipal,Subject,Repository;\nlet Federation=AWSCloudTrail\n| where TimeGenerated > ago(7d) and EventName == \"AssumeRoleWithWebIdentity\" and isempty(ErrorCode)\n| extend R=parse_json(ResponseElements),P=parse_json(RequestParameters)\n| where tostring(R.provider) == \"https://token.actions.githubusercontent.com\"\n    or tostring(R.provider) endswith \":oidc-provider/token.actions.githubusercontent.com\"\n| extend CloudScope=RecipientAccountId,CloudPrincipal=tostring(P.roleArn),Subject=tostring(R.subjectFromWebIdentityToken)\n| join kind=inner Bindings on CloudScope,CloudPrincipal,Subject\n| project FederationTime=TimeGenerated,Org=tostring(split(Repository,\"/\")[0]),FederatedRepository=Repository,\n    CloudPrincipal,CloudScope,Subject,CloudEventId=AwsEventId;\nfn_GH_Audit(ago(7d), now())\n| where Action in (\"org.update_member\",\"org.invite_member\",\"org.update_default_repository_permission\",\n    \"private_repository_forking.enable\",\"repo.access\",\"org.disable_oauth_app_restrictions\")\n| join kind=inner Federation on Org\n| where FederationTime between (EventTime .. (EventTime + 2h))\n    and (isempty(Repository) or Repository == FederatedRepository)\n| project EventTime,FederationTime,Org,Actor,ActorId,Action,Repository,FederatedRepository,\n    User,UserId,Permission,OldPermission,CloudScope,CloudPrincipal,Subject,EventId,CloudEventId\n| order by FederationTime desc\n| take 500\n",
+        "version": 2,
+        "tags": [
+          {
+            "name": "description",
+            "value": "H18: Governance change followed by inventoried GitHub AWS federation. Review source prerequisites before running; saving is not execution."
+          }
+        ]
+      }
+    }
+  ],
+  "outputs": {
+    "deployedHuntingQueryCount": {
+      "type": "int",
+      "value": 18
+    },
+    "huntingQueriesExecuted": {
+      "type": "bool",
+      "value": false
+    }
+  }
+}
