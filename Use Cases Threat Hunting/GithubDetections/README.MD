@@ -14,8 +14,6 @@ The pack helps a SOC investigate GitHub account compromise, CI/CD trust changes,
 | [templates](templates/) | Six header-only watchlist templates; no identity or credential values |
 | [discovery](discovery/) | Six saved readiness queries; do not run without authorization |
 | [deployment](deployment/) | Full ARM: 41 rules + 18 saved hunts; separate hunting-only ARM |
-| [review](review/) | Rule catalog, source contracts, protections and limitations |
-| [validation](validation/) | Offline KQL analysis and library checks |
 
 ## Capabilities and attack paths
 
